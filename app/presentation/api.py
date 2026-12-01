@@ -198,23 +198,56 @@ def create_app(service=None) -> FastAPI:
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def catalog(request: Request):
         """Отдаёт главную страницу просмотра каталога."""
-        return templates.TemplateResponse(request=request, name="catalog.html")
+        return templates.TemplateResponse(
+            request=request,
+            name="catalog.html",
+            context={"page": "catalog", "title": "Каталог товаров"},
+        )
 
     @app.get("/admin/import", response_class=HTMLResponse, include_in_schema=False)
     @app.get("/admin/review", response_class=HTMLResponse, include_in_schema=False)
-    @app.get("/admin/categories", response_class=HTMLResponse, include_in_schema=False)
-    @app.get("/admin/history", response_class=HTMLResponse, include_in_schema=False)
     def workspace(request: Request):
         """Отдаёт действующее рабочее место с явной маркировкой режима inference."""
         return templates.TemplateResponse(
             request=request,
             name="import.html",
             context={
+                "page": "import",
+                "title": "Импорт номенклатуры",
+                "open_review": request.url.path == "/admin/review",
                 "mode": service.inference.mode,
                 "upload_max_files": service.settings.upload_max_files,
                 "upload_max_bytes": service.settings.upload_max_bytes,
                 "upload_max_rows": service.settings.upload_max_rows,
             },
+        )
+
+    @app.get("/admin/products", response_class=HTMLResponse, include_in_schema=False)
+    @app.get("/admin/categories", response_class=HTMLResponse, include_in_schema=False)
+    @app.get("/admin/history", response_class=HTMLResponse, include_in_schema=False)
+    def management(request: Request):
+        """Открывает страницы управления с общей навигацией и независимыми адресами."""
+        page, title = {
+            "/admin/products": ("products", "Товары"),
+            "/admin/categories": ("categories", "Категории"),
+            "/admin/history": ("history", "История заданий"),
+        }[request.url.path]
+        return templates.TemplateResponse(
+            request=request, name="management.html", context={"page": page, "title": title}
+        )
+
+    @app.get("/update", response_class=HTMLResponse, include_in_schema=False)
+    @app.get("/trusted-sites", response_class=HTMLResponse, include_in_schema=False)
+    @app.get("/excel", response_class=HTMLResponse, include_in_schema=False)
+    def planned_page(request: Request):
+        """Показывает интерфейсы будущих операций с явно недоступными действиями."""
+        page, title = {
+            "/update": ("update", "Обновление данных"),
+            "/trusted-sites": ("trusted", "Доверенные сайты"),
+            "/excel": ("excel", "Заполнение цен по спецификациям"),
+        }[request.url.path]
+        return templates.TemplateResponse(
+            request=request, name="planned.html", context={"page": page, "title": title}
         )
 
     @app.get("/health/live")

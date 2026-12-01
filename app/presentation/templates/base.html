@@ -1,0 +1,28 @@
+<!-- app/presentation/templates/base.html -->
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Product Search Engine</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <script type="module" src="/static/js/navigation.js"></script>
+  {% block scripts %}{% endblock %}
+</head>
+<body data-page="{{ page }}"{% block body_attributes %}{% endblock %}>
+  <a class="skip-link" href="#main-content">К содержанию</a>
+  <div class="app-shell">
+    {% include 'components/navigation.html' %}
+    <main class="app-shell__content" id="main-content" tabindex="-1">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+  {% block dialogs %}{% endblock %}
+  <dialog id="about-dialog" aria-labelledby="about-title">
+    <h2 id="about-title">О проекте</h2>
+    <p>Product Search Engine — ценовой агрегатор. Каталог объединяет товары, предложения поставщиков и историю цен.</p>
+    <p><a href="/import-formats">Форматы импорта</a> · <a href="/docs">Документация API</a></p>
+    <form method="dialog"><button autofocus type="submit">Закрыть</button></form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,24 @@
+/* app/presentation/static/css/records.css */
+/* Таблицы управления и пустые состояния будущих операций. */
+.record-panel .toolbar { margin-bottom: 11px; }
+.record-panel .section-heading { margin-bottom: 10px; }
+.record-panel .table-wrap { border: 1px solid var(--line); border-radius: 6px; }
+.record-table { min-width: 640px; }
+.record-table__branch { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; padding-inline-start: calc(var(--branch-depth, 0) * 12px); }
+.record-table__branch small { font-weight: 400; }
+.record-table__toggle { border: 0; min-width: 25px; padding: 2px; }
+.record-table__actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.record-table__empty { padding: 18px 10px; color: var(--muted); text-align: center; }
+.status-label { display: inline-block; padding: 3px 6px; border-radius: 4px; background: var(--background); }
+.status-label[data-status="completed"] { background: var(--success); }
+.status-label:is([data-status="running"], [data-status="queued"]) { background: var(--review); }
+.status-label:is([data-status="completed_with_issues"], [data-status="cancel_requested"]) { background: var(--warning); }
+.status-label[data-status="failed"] { background: var(--error); }
+.planned__section { margin-top: 14px; }
+.planned__grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 12px; }
+.planned__drop { color: var(--muted); }
+.planned__instructions { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--background); }
+.planned__instructions ol { margin: 0; padding-inline-start: 20px; }
+.planned__instructions li + li { margin-top: 5px; }
+
+@media (max-width: 760px) { .planned__grid { grid-template-columns: minmax(0, 1fr); } }

@@ -330,7 +330,8 @@ function closeProduct() {
   state.productId = null;
   $('#catalog-card').hidden = true;
   document.querySelector('#catalog-products tr[aria-selected="true"]')?.setAttribute('aria-selected', 'false');
-  if (state.cardTrigger?.isConnected) state.cardTrigger.focus();
+  const trigger = state.cardTrigger?.isConnected ? state.cardTrigger : $('#catalog-search');
+  trigger.focus();
 }
 
 $('#catalog-all').dataset.scope = '';
@@ -349,6 +350,12 @@ $('#catalog-next').addEventListener('click', () => { state.offset += pageSize; l
 $('#catalog-close').addEventListener('click', closeProduct);
 $('#catalog-card').addEventListener('keydown', event => { if (event.key === 'Escape') closeProduct(); });
 $('#catalog-more-offers').addEventListener('click', loadOffers);
-loadProducts();
+const productId = new URLSearchParams(location.search).get('product');
+loadProducts().then(() => {
+  if (!state.cardToken && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(productId ?? '')) {
+    const trigger = document.querySelector(`[data-product-id="${productId}"]`);
+    return openProduct(productId, trigger);
+  }
+});
 loadTree().catch(reportError);
 loadManufacturers().catch(reportError);

@@ -1,0 +1,73 @@
+{# app/presentation/templates/management.html #}
+{% extends "base.html" %}
+{% block scripts %}<script type="module" src="/static/js/management.js"></script>{% endblock %}
+{% block content %}
+<header class="page-heading"><h1>{{ title }}</h1></header>
+<div id="notice" class="notice" role="status" aria-live="polite"></div>
+{% if page == "products" %}
+<section class="panel record-panel" id="products-view" aria-label="Управление товарами">
+  <form id="product-search-form" class="toolbar">
+    <label>Поиск товара<input id="product-search" type="search" maxlength="200" placeholder="Наименование или артикул"></label>
+    <button class="button--primary" type="submit">Найти</button>
+  </form>
+  <p id="product-count" class="muted" role="status"></p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Товары">
+    <table class="record-table">
+      <thead><tr><th scope="col">Наименование</th><th scope="col">Артикул</th><th scope="col">Производитель</th><th scope="col">Категория</th><th scope="col">Продавцы</th><th scope="col">Обновлено</th><th scope="col">Действия</th></tr></thead>
+      <tbody id="products"></tbody>
+    </table>
+  </div>
+  <div class="pagination">
+    <button id="products-previous" type="button" disabled>Назад</button>
+    <span id="products-page" aria-live="polite"></span>
+    <button id="products-next" type="button" disabled>Далее</button>
+  </div>
+</section>
+{% elif page == "categories" %}
+<section class="panel record-panel" id="categories-view" aria-label="Управление категориями">
+  <div class="toolbar">
+    <button class="button--primary" id="new-category" type="button">Добавить категорию</button>
+    <button id="reindex-button" type="button">Синхронизировать индекс</button>
+    <span id="index-status" class="muted" role="status"></span>
+  </div>
+  <div class="toolbar">
+    <label>Поиск категории<input id="manage-category-search" type="search" placeholder="Название или путь"></label>
+    <label class="check"><input id="manage-category-auto" type="checkbox"> Созданные автоматически</label>
+  </div>
+  <p id="category-list-count" class="muted" role="status">Загрузка категорий…</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Дерево категорий">
+    <table class="record-table">
+      <thead><tr><th scope="col">Категория</th><th scope="col">Товаров</th><th scope="col">Уровень</th><th scope="col">Создана</th><th scope="col">Тип</th><th scope="col">Действия</th></tr></thead>
+      <tbody id="all-categories"></tbody>
+    </table>
+  </div>
+</section>
+{% else %}
+<section class="panel record-panel" id="history-view" aria-label="История импорта">
+  <div class="toolbar">
+    <label>Тип задания<select id="history-operation"><option value="">Все</option><option value="import">Импорт номенклатуры</option><option value="reclassify">Повторная классификация</option><option value="ksr">Определение КСР</option></select></label>
+    <label>Статус<select id="history-status"><option value="">Все</option></select></label>
+    <label>Период<select id="history-period"><option value="">За всё время</option><option value="7">Последние 7 дней</option><option value="30">Последние 30 дней</option></select></label>
+  </div>
+  <p id="history-result" class="muted" role="status">Загрузка истории…</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="История заданий">
+    <table class="record-table">
+      <thead><tr><th scope="col">Дата и время</th><th scope="col">Тип задания</th><th scope="col">Строк</th><th scope="col">Обработано</th><th scope="col">Статус</th><th scope="col">Результат</th></tr></thead>
+      <tbody id="history"></tbody>
+    </table>
+  </div>
+  <div class="pagination">
+    <button id="history-previous" type="button" disabled>Назад</button>
+    <span id="history-page" aria-live="polite"></span>
+    <button id="history-next" type="button" disabled>Далее</button>
+  </div>
+</section>
+{% endif %}
+{% endblock %}
+{% block dialogs %}
+{% if page == "products" %}{% include "components/archive-dialog.html" %}{% endif %}
+{% if page == "categories" %}
+  {% include "components/category-dialog.html" %}
+  {% include "components/category-change-dialog.html" %}
+{% endif %}
+{% endblock %}

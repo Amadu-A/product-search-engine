@@ -1,0 +1,8 @@
+<!-- app/presentation/templates/components/category-change-dialog.html -->
+<dialog id="archive-category-dialog" aria-labelledby="archive-category-title">
+  <h2 id="archive-category-title">Удалить категорию</h2><p id="archive-category-path"></p>
+  <label id="archive-category-target-label"><span>Перенести связанные записи</span><select id="archive-category-target"><option value="">Без переноса</option></select></label>
+  <label id="archive-category-name-label" hidden>Новое название<input id="archive-category-name" maxlength="150"></label>
+  <p id="archive-category-impact" role="status"></p>
+  <div class="toolbar"><button type="button" id="archive-category-cancel" autofocus>Отмена</button><button type="button" id="archive-category-preview">Проверить связи</button><button type="button" id="archive-category-confirm" hidden>Удалить категорию</button></div>
+</dialog>

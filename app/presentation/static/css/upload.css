@@ -1,52 +1,35 @@
 /* app/presentation/static/css/upload.css */
-.upload, .panel, .header nav, .mobile-tabs, .toolbar label {
-  min-width: 0;
-}
-
-.upload__files {
+/* Выбор файлов и ограниченный предпросмотр данных. */
+.upload form { display: grid; gap: 8px; }
+.upload form > p, .upload form > ul { margin: 0; }
+.upload section { margin-top: 12px; }
+.upload section > button { margin-top: 8px; }
+.upload__drop {
   display: grid;
-  gap: 8px;
-  list-style: none;
-  padding: 0;
+  justify-items: center;
+  align-content: center;
+  gap: 7px;
+  min-height: 166px;
+  padding: 15px 10px;
+  border: 1px dashed var(--teal);
+  border-radius: var(--radius);
+  background: var(--background);
+  text-align: center;
 }
-
+.upload__drop--active { background: var(--selected); border-style: solid; }
+.upload__icon { color: var(--link); font-size: 29px; line-height: 1; }
+.upload__files { display: grid; gap: 5px; list-style: none; padding: 0; }
 .upload__file {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
-  padding: 8px;
+  gap: 7px;
+  padding: 7px;
   border: 1px solid var(--line);
   border-radius: 6px;
 }
-
-.upload__file p {
-  margin: 4px 0 0;
-}
-
-.upload__progress {
-  width: 100%;
-  accent-color: var(--teal);
-}
-
-.upload__file, #upload-status, #preview-files, .events li, .history-row {
-  overflow-wrap: anywhere;
-}
-
-@media (max-width: 760px) {
-  .workspace, .review__panes {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .counters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .header nav, .mobile-tabs {
-    flex-wrap: wrap;
-  }
-
-  .header nav {
-    flex: 0 0 100%;
-  }
-}
+.upload__file p { margin: 3px 0 0; }
+.upload__progress { width: 100%; }
+.upload__preview { max-height: 220px; }
+#mapping-fields { display: grid; gap: 6px; max-height: 320px; overflow: auto; }
+.upload__file, #upload-status, #preview-files, .events li { overflow-wrap: anywhere; }

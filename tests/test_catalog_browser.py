@@ -188,6 +188,7 @@ def test_public_catalog_filters_pagination_and_price_card(browser_workspace, tmp
         expect(page.locator("#catalog-empty")).to_be_visible()
         page.set_viewport_size({"width": 360, "height": 800})
         assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        page.get_by_role("button", name="Развернуть меню").click()
         page.get_by_role("link", name="История").click()
         expect(page.locator("#history-view")).to_be_visible()
         assert not errors
@@ -281,7 +282,7 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
         assert report["job"]["archived_not_product_count"] == 2
         assert len(report["items"]) == 5 and report["statuses"]["not_product"] == 2
 
-        page.get_by_role("button", name="Категории", exact=True).first.click()
+        page.get_by_role("link", name="Категории", exact=True).click()
         page.locator("#manage-category-search").fill("Контрольная категория")
         page.locator("#all-categories").get_by_role("button", name="Удалить категорию").click()
         page.locator("#archive-category-preview").click()
@@ -289,8 +290,8 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
         expect(page.locator("#archive-category-confirm")).not_to_be_visible()
         page.locator("#archive-category-cancel").click()
 
-        page.get_by_role("button", name="Товары", exact=True).click()
-        product = page.locator("#products li", has_text="Кабель для проверки")
+        page.get_by_role("link", name="Товары", exact=True).click()
+        product = page.locator("#products tr", has_text="Кабель для проверки")
         product.get_by_role("button", name="Удалить товар").click()
         page.locator("#archive-confirm").click()
         expect(product).to_have_count(0)
@@ -306,14 +307,15 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
                 unit.all("classification_decisions", method="manual")[0]["evidence"]["reason"] == ""
             )
 
-        page.get_by_role("button", name="Категории", exact=True).first.click()
+        page.get_by_role("link", name="Категории", exact=True).click()
+        page.locator("#manage-category-search").fill("Контрольная категория")
         page.locator("#all-categories").get_by_role("button", name="Удалить категорию").click()
         page.locator("#archive-category-preview").click()
         expect(page.locator("#archive-category-impact")).to_contain_text(
             "Исторические связи сохранятся"
         )
         page.locator("#archive-category-confirm").click()
-        expect(page.locator("#all-categories li")).to_have_count(0)
+        expect(page.locator("#all-categories tr")).to_have_count(0)
         with service.store.transaction() as unit:
             assert not unit.get("categories", manual["id"])["is_active"]
             assert unit.get("products", assigned["product_id"])["category_id"] == UUID(manual["id"])
@@ -324,6 +326,139 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
             and archived["product_id"] == assigned["product_id"]
         )
         assert replay["database_counts"]["products"] == report["database_counts"]["products"]
+        assert not errors
+        browser.close()
+
+
+def test_aggregator_navigation_and_layout(browser_workspace, tmp_path):
+    """Проверяет восемь разделов, сохранённое задание и ширину экранов в обычном HTTP."""
+    service, address = browser_workspace
+    root = service.create_category({"name": "Электромонтаж", "reason": "Стенд"}, "test", "wiring")
+    leaf = service.create_category(
+        {"name": "Силовые кабели", "parent_id": root["id"], "reason": "Стенд"}, "test", "cables"
+    )
+    path = input_file(
+        tmp_path,
+        [
+            {
+                "name": "Кабель силовой ВВГнг 3×2,5",
+                "mpn": "КБ-325",
+                "manufacturer": "Стендовый завод",
+                "seller": "Стендовый поставщик",
+                "price": "98.50",
+                "currency": "RUB",
+                "price_date": "2024-11-15",
+                "product_url": "https://example.org/cable",
+            },
+            {"name": "Каталог коллекция кабелей"},
+        ],
+    )
+    completed = run_import(service, path)
+    item = service.report(completed)["items"][0]
+    service.decide(
+        item["id"],
+        {"category_id": leaf["id"], "expected_version": item["processing_version"]},
+        "test",
+        "stage041-assignment",
+    )
+    path = input_file(tmp_path, [{"name": "Кабель для остановленного задания"}])
+    stopped = service.upload([(path.name, path)])["job"]["id"]
+    service.start(stopped, "start:" + stopped)
+    service.control(stopped, "cancel")
+    pages = [
+        ("01-catalog", "/", "Каталог"),
+        ("02-update", "/update", "Обновление"),
+        ("03-trusted-sites", "/trusted-sites", "Доверенные сайты"),
+        ("04-excel", "/excel", "Загрузка Excel"),
+        ("05-import", f"/admin/import?job={completed}", "Импорт номенклатуры"),
+        ("06-products", "/admin/products", "Товары"),
+        ("07-categories", "/admin/categories", "Категории"),
+        ("08-history", "/admin/history", "История"),
+    ]
+    screenshots = Path(".tmp/browser/stage041")
+    screenshots.mkdir(parents=True, exist_ok=True)
+    errors = []
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(args=["--no-sandbox"])
+        page = browser.new_page(viewport={"width": 1500, "height": 960}, locale="ru")
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        for name, url, label in pages:
+            response = page.goto(address + url)
+            assert response.ok
+            expect(page.locator("main")).to_have_count(1)
+            expect(page.locator(".sidebar a[aria-current=page]")).to_have_accessible_name(label)
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            if label == "Каталог":
+                page.get_by_role("button", name="Кабель силовой ВВГнг 3×2,5").click()
+                expect(page.locator("#catalog-offers")).to_contain_text("Стендовый поставщик")
+                expect(page.locator("#catalog-category-path")).to_contain_text("Силовые кабели")
+            elif label == "Импорт номенклатуры":
+                expect(page.locator("#progress-label")).to_have_text("Обработано 2 / 2")
+                expect(page.locator("#items tr")).to_have_count(2)
+            elif label == "Товары":
+                expect(page.locator("#products")).to_contain_text("КБ-325")
+            elif label == "Категории":
+                page.get_by_role("button", name="Подкатегории: Электромонтаж").click()
+                expect(page.locator("#all-categories")).to_contain_text("Силовые кабели")
+            elif label == "История":
+                expect(page.locator("#history tr")).to_have_count(2)
+            else:
+                expect(page.locator("#planned-status")).to_contain_text("В разработке")
+                assert not page.locator("main button:enabled").count()
+            page.screenshot(path=screenshots / f"{name}.png", full_page=True)
+
+        page.get_by_role("button", name="Свернуть меню").click()
+        page.get_by_role("link", name="Товары", exact=True).click()
+        expect(page.locator("body")).to_have_attribute("data-sidebar-collapsed", "")
+        page.get_by_role("link", name="Кабель силовой ВВГнг 3×2,5").click()
+        expect(page.locator("#catalog-offers")).to_contain_text("Стендовый поставщик")
+        page.get_by_role("button", name="О проекте").click()
+        expect(page.get_by_role("dialog", name="О проекте")).to_be_visible()
+        page.get_by_role("dialog").get_by_role("button", name="Закрыть").click()
+        page.get_by_role("link", name="Категории", exact=True).click()
+        page.get_by_label("Поиск категории").fill("Силовые кабели")
+        row = page.locator("#all-categories tr", has_text="Силовые кабели")
+        expect(row).to_have_count(1)
+        page.get_by_label("Созданные автоматически").check()
+        expect(row).to_have_count(0)
+        page.get_by_label("Созданные автоматически").uncheck()
+        row.get_by_role("button", name="Переименовать категорию").click()
+        page.get_by_label("Новое название").fill("Кабели силовые")
+        page.get_by_role("button", name="Проверить связи").click()
+        dialog = page.get_by_role("dialog", name="Переименовать категорию")
+        expect(dialog.locator("#archive-category-impact")).to_contain_text("Кабели силовые")
+        dialog.get_by_role("button", name="Переименовать категорию").click()
+        expect(page.locator("#notice")).to_contain_text("Изменение категории сохранено")
+        with page.expect_response("**/api/v1/taxonomy/reindex") as indexed:
+            page.get_by_role("button", name="Синхронизировать индекс").click()
+        assert indexed.value.status == 202
+        page.get_by_role("link", name="История", exact=True).click()
+        page.locator("#history-status").select_option("canceled")
+        expect(page.locator("#history tr")).to_have_count(1)
+        page.locator(f"#history a[href$='{stopped}']").click()
+        expect(page.locator("#job-status")).to_have_text("Остановлено")
+        page.reload()
+        expect(page.get_by_role("button", name="Продолжить")).to_be_enabled()
+        page.goto(address + f"/admin/review?job={completed}")
+        expect(page.locator("#progress-label")).to_have_text("Обработано 2 / 2")
+        expect(page.locator("#item-status")).to_have_value("needs_review")
+
+        for width in (320, 390):
+            page.set_viewport_size({"width": width, "height": 825})
+            for _, url, label in pages:
+                page.goto(address + url)
+                expect(page.get_by_role("button", name="Развернуть меню")).to_be_visible()
+                if label == "Импорт номенклатуры":
+                    page.get_by_role("button", name="Обработка", exact=True).click()
+                    expect(page.locator("#progress-label")).to_have_text("Обработано 2 / 2")
+                    expect(page.get_by_role("button", name="Определить коды КСР")).to_be_visible()
+                    if width == 390:
+                        page.screenshot(path=screenshots / "09-mobile-import.png", full_page=True)
+                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        page.get_by_role("button", name="Развернуть меню").click()
+        page.get_by_role("link", name="История", exact=True).focus()
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("button", name="Развернуть меню")).to_be_focused()
         assert not errors
         browser.close()
 
@@ -498,7 +633,10 @@ def test_file_chooser_drop_and_multipart_on_http(browser_workspace, tmp_path, mo
         expect(page.locator("#selected-files")).to_contain_text("Готов к загрузке")
         expect(send).to_have_text("Загрузить и проверить (1)")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        assert page.locator(".header nav").evaluate("(nav) => nav.scrollWidth <= nav.clientWidth")
+        page.get_by_role("button", name="Развернуть меню").click()
+        menu = page.locator("#sidebar-menu")
+        assert menu.evaluate("(menu) => menu.scrollWidth <= menu.clientWidth")
+        page.get_by_role("button", name="Свернуть меню").click()
         Path(".tmp/browser").mkdir(parents=True, exist_ok=True)
         page.screenshot(path=".tmp/browser/stage024-upload-mobile.png", full_page=True)
         page.get_by_role("button", name="Удалить " + path.name).click()

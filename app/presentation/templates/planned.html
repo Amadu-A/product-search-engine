@@ -1,0 +1,65 @@
+{# app/presentation/templates/planned.html #}
+{% extends "base.html" %}
+{% block content %}
+<header class="page-heading"><h1>{{ title }}</h1></header>
+{% if page == "update" %}
+<p class="muted">Сбор номенклатуры и цен с доверенных сайтов.</p>
+<p class="status-message status-message--warning" id="planned-status">В разработке. Обновление цен и сбор данных пока недоступны.</p>
+<section class="panel record-panel" aria-describedby="planned-status">
+  <div class="toolbar">
+    <button class="button--primary" type="button" disabled>Запустить обновление</button>
+    <button type="button" disabled>Остановить</button>
+    <label>Источник<select disabled><option>Все источники</option></select></label>
+  </div>
+  <div class="planned__section">
+    <h2>Ход выполнения по источникам</h2>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Обновление по источникам">
+      <table class="record-table">
+        <thead><tr><th scope="col">Сайт</th><th scope="col">Статус</th><th scope="col">Товаров</th><th scope="col">Обновлено цен</th><th scope="col">Ошибок</th><th scope="col">Время</th></tr></thead>
+        <tbody><tr><td class="record-table__empty" colspan="6">Сбор данных пока недоступен</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{% elif page == "trusted" %}
+<p class="muted">Источники номенклатуры, цен и наличия.</p>
+<p class="status-message status-message--warning" id="planned-status">В разработке. Подключение и настройка источников пока недоступны.</p>
+<section class="panel record-panel" aria-describedby="planned-status">
+  <div class="section-heading"><h2>Источники</h2><button class="button--primary" type="button" disabled>Добавить источник</button></div>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Список источников">
+    <table class="record-table">
+      <thead><tr><th scope="col">Сайт</th><th scope="col">Тип источника</th><th scope="col">Способ доступа</th><th scope="col">Статус подключения</th><th scope="col">Последнее обновление</th></tr></thead>
+      <tbody><tr><td class="record-table__empty" colspan="5">Подключённых источников нет</td></tr></tbody>
+    </table>
+  </div>
+</section>
+{% else %}
+<p class="muted">Подготовка Excel-файлов с ценами из каталога.</p>
+<p class="status-message status-message--warning" id="planned-status">В разработке. Загрузка и обработка спецификаций пока недоступны.</p>
+<section class="panel record-panel" aria-describedby="planned-status">
+  <div class="planned__grid">
+    <div class="upload__drop planned__drop">
+      <strong>Файл спецификации Excel</strong>
+      <button type="button" disabled>Выбрать файл</button>
+    </div>
+    <div class="planned__instructions">
+      <h2>Как будет работать</h2>
+      <ol>
+        <li>Загрузите спецификацию с наименованиями или артикулами.</li>
+        <li>Сервис сопоставит позиции с товарами каталога.</li>
+        <li>Скачайте файл с ценами и результатами сопоставления.</li>
+      </ol>
+    </div>
+  </div>
+  <div class="planned__section">
+    <h2>Последние загрузки</h2>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Последние загрузки Excel">
+      <table class="record-table">
+        <thead><tr><th scope="col">Файл</th><th scope="col">Дата</th><th scope="col">Статус</th><th scope="col">Строк</th><th scope="col">Сопоставлено</th><th scope="col">Заполнено цен</th></tr></thead>
+        <tbody><tr><td class="record-table__empty" colspan="6">Обработка файлов пока недоступна</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

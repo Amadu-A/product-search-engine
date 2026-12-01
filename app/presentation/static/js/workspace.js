@@ -2,6 +2,10 @@
 // Рабочее место: реальные загрузки, durable progress, ручные решения и SQL-категории.
 import {api, element, uploadFiles} from './api.js';
 import {connectEvents} from './events.js';
+import {
+  bindArchiveDialog, bindCategoryDialog, fail, indexStatus, isAssignable,
+  jobOperation, jobStatus, listen, notice, updateCategoryParents,
+} from './workspace-ui.js';
 
 const $ = selector => document.querySelector(selector);
 const state = {job: null, preview: null, selected: null, category: null, categories: [], offset: 0, total: 0, stream: null};
@@ -9,16 +13,11 @@ state.bulk = new Map();
 state.bulkPreview = null;
 const terminal = new Set(['completed', 'completed_with_issues', 'failed', 'canceled']);
 const completed = new Set(['completed', 'completed_with_issues']);
-const labels = {pending:'Ожидает', understanding:'Распознавание', matching:'Сопоставление', classifying:'Классификация', assigned:'Назначено', needs_review:'На проверке', taxonomy_gap:'Нет категории', not_product:'Не товар', invalid_record:'Некорректная строка', error:'Ошибка', queued:'В очереди', running:'Обработка', preview_ready:'Готов preview', completed:'Завершено', completed_with_issues:'Завершено с замечаниями', canceled:'Остановлено', cancel_requested:'Остановка'};
+const labels = {...jobStatus, pending:'Ожидает', understanding:'Распознавание',
+  matching:'Сопоставление', classifying:'Классификация', assigned:'Назначено',
+  needs_review:'На проверке', taxonomy_gap:'Нет категории', not_product:'Не товар',
+  invalid_record:'Некорректная строка', error:'Ошибка'};
 
-function notice(message, error = false) {
-  $('#notice').textContent = message;
-  $('#notice').className = error ? 'notice notice--error' : 'notice';
-}
-function fail(error) { notice(error.message || String(error), true); }
-function listen(selector, event, callback) {
-  $(selector).addEventListener(event, e => Promise.resolve(callback(e)).catch(fail));
-}
 function mobileTab(name) {
   if (!['file', 'processing', 'review', 'categories'].includes(name)) return;
   document.body.dataset.mobileTab = name;
@@ -27,23 +26,6 @@ function mobileTab(name) {
 }
 document.querySelectorAll('.mobile-tabs button').forEach(button => button.addEventListener('click', () => mobileTab(button.dataset.mobileTab)));
 mobileTab(sessionStorage.getItem('pse-mobile-tab') || 'file');
-function showView(name) {
-  $('#import-view').hidden = !['import', 'review'].includes(name);
-  $('#history-view').hidden = name !== 'history';
-  $('#categories-view').hidden = name !== 'categories';
-  $('#products-view').hidden = name !== 'products';
-  document.querySelectorAll('[data-view]').forEach(button => {
-    if (button.dataset.view === name) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
-  });
-  if (name === 'history') history().catch(fail);
-  if (name === 'import') mobileTab('file');
-  if (name === 'review') { mobileTab('review'); $('#item-status').value = 'needs_review'; refreshItems().catch(fail); }
-  if (name === 'categories') renderAllCategories();
-  if (name === 'products') renderProducts().catch(fail);
-}
-document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => showView(button.dataset.view)));
-
 async function categories() {
   state.categories = await api('/categories/tree');
   if (state.category && !state.categories.some(c => c.id === state.category && isAssignable(c))) {
@@ -52,12 +34,7 @@ async function categories() {
     $('#assign-button').disabled = true;
   }
   renderTree();
-  const select = $('#category-parent');
-  select.replaceChildren(new Option('Корневая категория', ''));
-  state.categories.filter(c => c.is_active && c.review_status !== 'deprecated').sort((a,b) => a.path_names.join(' / ').localeCompare(b.path_names.join(' / '), 'ru')).forEach(category => select.add(new Option(category.path_names.join(' → '), category.id)));
-}
-function isAssignable(category) {
-  return category.is_active && category.is_assignable && category.ancestors_active && category.review_status !== 'deprecated';
+  updateCategoryParents(state.categories);
 }
 function renderTree() {
   const query = $('#category-search').value.toLocaleLowerCase('ru');
@@ -91,67 +68,6 @@ function renderTree() {
   };
   (children.get('') || []).forEach(category => tree.append(branch(category,0)));
 }
-function renderAllCategories() {
-  const query = $('#manage-category-search').value.trim().toLocaleLowerCase('ru');
-  const automatic = $('#manage-category-auto').checked;
-  const rows = state.categories
-    .filter(c => c.is_active && (!automatic || ['automatic','ksr'].includes(c.category_origin)) && c.path_names.join(' → ').toLocaleLowerCase('ru').includes(query))
-    .sort((a,b) => a.path_names.join(' / ').localeCompare(b.path_names.join(' / '), 'ru'));
-  $('#category-list-count').textContent = rows.length > 100
-    ? `Показано 100 из ${rows.length}. Уточните поиск.` : `Найдено категорий: ${rows.length}`;
-  $('#all-categories').replaceChildren(...rows.slice(0,100).map(category => {
-    const row = element('li');
-    const remove = element('button', 'Удалить категорию');
-    remove.type = 'button';
-    remove.addEventListener('click', () => openCategoryArchive(category));
-    const description = element('span', category.path_names.join(' → '));
-    const origin = {ksr:'Автоматически по КСР',automatic:'Автоматически',manual:'Вручную',petrovich:'Петрович'};
-    description.append(element('small', [
-      `${category.product_count} товаров`, origin[category.category_origin], category.ksr_code && `КСР ${category.ksr_code}`,
-      category.origin_created_at && new Date(category.origin_created_at).toLocaleDateString('ru-RU'), category.origin_reason,
-    ].filter(Boolean).join(' · '), 'muted'));
-    const actions = element('div', null, 'toolbar');
-    for (const [action, label] of Object.entries({rename:'Переименовать',move:'Перенести',merge:'Объединить'})) {
-      const button = element('button', label);
-      button.type = 'button';
-      button.addEventListener('click', () => openCategoryArchive(category, action));
-      actions.append(button);
-    }
-    actions.append(remove);
-    row.append(description, actions);
-    return row;
-  }));
-}
-let productsOffset = 0;
-async function renderProducts() {
-  const params = new URLSearchParams({q:$('#product-search').value,offset:productsOffset,limit:50});
-  const result = await api(`/products?${params}`);
-  $('#product-count').textContent = `Найдено товаров: ${result.total}`;
-  $('#products').replaceChildren(...result.items.map(product => {
-    const row = element('li');
-    const category = state.categories.find(c => c.id === product.category_id);
-    const description = element('span', product.canonical_name);
-    description.append(element('small', category?.path_names.join(' → ') || 'Без категории', 'muted'));
-    const remove = element('button', 'Удалить товар');
-    remove.type = 'button';
-    remove.addEventListener('click', () => confirmProductArchive(product));
-    row.append(description, remove);
-    return row;
-  }));
-  $('#products-previous').disabled = !productsOffset;
-  $('#products-next').disabled = productsOffset + 50 >= result.total;
-}
-
-function confirmProductArchive(product) {
-  confirmArchive(`Удалить «${product.canonical_name}» и скрыть его предложения? Исходные записи и ручные решения останутся в истории.`, async () => {
-    const result = await api(`/products/${product.id}/archive`, {method:'POST',body:JSON.stringify({confirm:true})});
-    productsOffset = 0;
-    await Promise.all([renderProducts(), refresh()]);
-    if (state.selected?.product?.id === product.id) await selectItem(state.selected.item.id);
-    notice(`Товар удалён из каталога. Скрыто предложений: ${result.offers_archived}.`);
-  });
-}
-
 function renderPreview(result) {
   state.preview = result;
   $('#preview').hidden = false;
@@ -199,9 +115,8 @@ async function refresh() {
   if (targetJob !== state.job) return;
   const total = job.operation_total ?? job.total_count;
   const processed = job.operation_processed ?? job.processed_count;
-  const operation = {import:'Импорт',reclassify:'Повторная классификация',ksr:'Определение КСР'};
   $('#progress').value = total ? processed / total * 100 : 0;
-  const prefix = job.operation && job.operation !== 'import' ? operation[job.operation] + ' · ' : '';
+  const prefix = job.operation && job.operation !== 'import' ? jobOperation[job.operation] + ' · ' : '';
   $('#progress-label').textContent = `${prefix}Обработано ${processed} / ${total}${job.operation_errors ? ` · Ошибок: ${job.operation_errors}` : ''}`;
   $('#job-status').textContent = labels[job.status] || job.status;
   $('#assigned-count').textContent = job.assigned_count;
@@ -337,17 +252,6 @@ async function decision(action, categoryId = state.category) {
   notice('Решение сохранено в PostgreSQL');
   await selectItem(item.id); await refresh();
 }
-async function history() {
-  const jobs = await api('/import-jobs');
-  $('#history').replaceChildren();
-  jobs.forEach(job => {
-    const row = element('div', undefined, 'history-row');
-    const button = element('button', `${new Date(job.created_at).toLocaleString()} · ${labels[job.status] || job.status}`);
-    button.addEventListener('click', () => { showView('import'); selectJob(job.id).catch(fail); });
-    row.append(button, element('span', `${job.processed_count} / ${job.total_count}`)); $('#history').append(row);
-  });
-}
-
 const uploadForm = $('#upload-form');
 const maxFiles = Number(uploadForm.dataset.maxFiles);
 const maxBytes = Number(uploadForm.dataset.maxBytes);
@@ -524,38 +428,14 @@ listen('#bulk-confirm','click',async () => {
   $('#bulk-dialog').close(); state.bulk.clear(); updateBulk(); await refresh();
   notice(`Назначено: ${result.applied.length}. Конфликты версий: ${result.conflicts.length}`, result.conflicts.length > 0);
 });
-listen('#new-category','click',() => { $('#category-parent').value = state.category || ''; $('#category-dialog').showModal(); });
-listen('#close-dialog','click',() => $('#category-dialog').close());
-listen('#category-form','submit',async event => {
-  event.preventDefault();
-  const result = await api('/categories',{method:'POST',body:JSON.stringify({name:$('#category-name').value,parent_id:$('#category-parent').value || null,is_assignable:$('#category-assignable').checked,description:$('#category-description').value || null,purpose:$('#category-purpose').value || null,exclusions:$('#category-exclusions').value || null,reason:$('#category-reason').value})});
-  state.category = result.id; $('#selected-category').textContent = result.name; $('#category-dialog').close();
-  await categories(); updateReviewActions(); notice('Категория создана. Индекс: sync_pending');
-});
-listen('#product-search-form','submit',event => {
-  event.preventDefault();
-  productsOffset = 0;
-  return renderProducts();
-});
-listen('#products-previous','click',() => { productsOffset = Math.max(0,productsOffset - 50); return renderProducts(); });
-listen('#products-next','click',() => { productsOffset += 50; return renderProducts(); });
+bindCategoryDialog(async result => {
+  state.category = result.id;
+  $('#selected-category').textContent = result.name;
+  await categories();
+  updateReviewActions();
+}, () => state.category);
 
-let archiveAction;
-function confirmArchive(description, action) {
-  archiveAction = action;
-  $('#archive-description').textContent = description;
-  $('#archive-dialog').showModal();
-}
-listen('#archive-cancel','click',() => $('#archive-dialog').close());
-listen('#archive-confirm','click',async event => {
-  event.currentTarget.disabled = true;
-  $('#archive-dialog').close();
-  try {
-    await archiveAction();
-  } finally {
-    $('#archive-confirm').disabled = false;
-  }
-});
+const confirmArchive = bindArchiveDialog();
 listen('#archive-not-products','click',() => {
   const jobId = state.job;
   const expectedCount = state.notProductCount;
@@ -572,93 +452,23 @@ listen('#archive-not-products','click',() => {
   });
 });
 
-let archivedCategory;
-let categoryArchivePlan;
-function resetCategoryArchivePlan() {
-  categoryArchivePlan = null;
-  $('#archive-category-impact').textContent = '';
-  $('#archive-category-confirm').hidden = true;
-  $('#archive-category-preview').hidden = false;
-}
-const categoryActions = {deactivate:'Удалить категорию',rename:'Переименовать категорию',
-  move:'Перенести категорию',merge:'Объединить категории'};
-function openCategoryArchive(category, action = 'deactivate') {
-  archivedCategory = {...category,action};
-  $('#archive-category-title').textContent = categoryActions[action];
-  $('#archive-category-confirm').textContent = categoryActions[action];
-  $('#archive-category-path').textContent = category.path_names.join(' → ');
-  const target = $('#archive-category-target');
-  $('#archive-category-target-label').hidden = action === 'rename';
-  $('#archive-category-target-label span').textContent = action === 'move' ? 'Новая родительская категория' : 'Перенести связанные записи';
-  $('#archive-category-name-label').hidden = action !== 'rename';
-  $('#archive-category-name').value = action === 'rename' ? category.name : '';
-  target.replaceChildren(new Option({move:'В корень каталога',merge:'Выберите категорию'}[action] || 'Без переноса', ''));
-  state.categories.filter(c => (action === 'move' ? c.is_active && c.ancestors_active : isAssignable(c)) && !c.path_ids.includes(category.id))
-    .sort((a,b) => a.path_names.join(' / ').localeCompare(b.path_names.join(' / '), 'ru'))
-    .forEach(c => target.add(new Option(c.path_names.join(' → '), c.id)));
-  resetCategoryArchivePlan();
-  $('#archive-category-dialog').showModal();
-}
-listen('#manage-category-search','input',renderAllCategories);
-listen('#manage-category-auto','change',renderAllCategories);
-listen('#archive-category-cancel','click',() => $('#archive-category-dialog').close());
-listen('#archive-category-target','change',resetCategoryArchivePlan);
-listen('#archive-category-name','input',resetCategoryArchivePlan);
-listen('#archive-category-preview','click',async event => {
-  const button = event.currentTarget;
-  const target = $('#archive-category-target');
-  const category = archivedCategory;
-  const targetId = target.value;
-  const name = $('#archive-category-name');
-  const newName = name.value.trim();
-  button.disabled = target.disabled = name.disabled = true;
-  try {
-    const proposal = await api('/taxonomy/change-sets', {method:'POST',body:JSON.stringify({
-      action:category.action,category_id:category.id,target_category_id:targetId || null,
-      new_name:newName || null,reason:categoryActions[category.action]
-    })});
-    if (!$('#archive-category-dialog').open || archivedCategory !== category || target.value !== targetId) return;
-    categoryArchivePlan = proposal;
-    const plan = categoryArchivePlan.preview;
-    const referenceCount = Object.values(plan.references).reduce((sum,count) => sum + count, 0);
-    const impact = category.action === 'rename' ? `Новое название «${newName}».` :
-      category.action === 'move' ? `Новый родитель «${target.selectedOptions[0].text}».` :
-      target.value ? `Связи будут перенаправлены в «${target.selectedOptions[0].text}».` : 'Исторические связи сохранятся.';
-    $('#archive-category-impact').textContent = `Активных товаров: ${plan.active_products}. Связей: ${referenceCount}. ${impact}`;
-    $('#archive-category-confirm').hidden = false;
-    button.hidden = true;
-  } catch (error) {
-    if (archivedCategory === category) $('#archive-category-impact').textContent = error.message;
-  } finally {
-    button.disabled = target.disabled = name.disabled = false;
-  }
-});
-listen('#archive-category-confirm','click',async event => {
-  const button = event.currentTarget;
-  button.disabled = true;
-  try {
-    const plan = categoryArchivePlan;
-    await api(`/taxonomy/change-sets/${plan.id}/apply`, {method:'POST',body:JSON.stringify({expected_sha256:plan.preview_sha256})});
-    $('#archive-category-dialog').close();
-    await categories();
-    renderAllCategories();
-    await refresh();
-    notice(plan.action === 'deactivate' ? 'Категория удалена из каталога. Индекс синхронизируется.' :
-      'Изменение категории сохранено. Индекс синхронизируется.');
-  } catch (error) {
-    resetCategoryArchivePlan();
-    $('#archive-category-impact').textContent = error.message;
-    fail(error);
-  } finally {
-    button.disabled = false;
-  }
-});
-listen('#reindex-button','click',async () => { await api('/taxonomy/reindex',{method:'POST'}); notice('Запрошена синхронизация индекса'); });
-async function indexStatus() { const result = await api('/taxonomy/index-status'); $('#index-status').textContent = `Qdrant: ${result.status} · очередь ${result.pending_events}`; }
 await categories().catch(fail);
 await indexStatus().catch(fail);
 setInterval(() => indexStatus().catch(fail), 5000);
-const jobId = new URL(location).searchParams.get('job') || localStorage.getItem('pse-import-job');
-if (jobId) await selectJob(jobId).catch(fail);
-const section = {'/admin/review':'review', '/admin/categories':'categories', '/admin/history':'history'}[location.pathname];
-if (section) showView(section);
+
+const openReview = document.body.hasAttribute('data-open-review');
+if (openReview) {
+  mobileTab('review');
+  $('#item-status').value = 'needs_review';
+}
+try {
+  let jobId = new URL(location).searchParams.get('job') || localStorage.getItem('pse-import-job');
+  if (!jobId) {
+    const jobs = await api('/import-jobs');
+    jobId = jobs.find(job => ['queued', 'running', 'cancel_requested'].includes(job.status))?.id;
+  }
+  if (jobId) await selectJob(jobId);
+  if (openReview) $('#review-panel').scrollIntoView({block: 'start'});
+} catch (error) {
+  fail(error);
+}

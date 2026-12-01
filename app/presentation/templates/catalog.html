@@ -1,88 +1,68 @@
-<!-- app/presentation/templates/catalog.html -->
-<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Каталог товаров · Product Search Engine</title>
-  <link rel="stylesheet" href="/static/css/style.css">
-  <script type="module" src="/static/js/catalog.js"></script>
-</head>
-<body class="catalog">
-  <header class="catalog-header">
-    <a class="catalog-header__brand" href="/">Product Search Engine</a>
-    <nav class="catalog-header__nav" aria-label="Разделы сервиса">
-      <a href="/" aria-current="page">Каталог</a>
-      <a href="/admin/import">Импорт</a>
-      <a href="/admin/review">Проверка</a>
-      <a href="/admin/categories">Категории</a>
-      <a href="/admin/history">История</a>
+{# app/presentation/templates/catalog.html #}
+{% extends "base.html" %}
+{% block scripts %}<script type="module" src="/static/js/catalog.js"></script>{% endblock %}
+{% block content %}
+<header class="page-heading"><h1>{{ title }}</h1></header>
+<div class="catalog__layout">
+  <aside class="catalog__sidebar panel" aria-labelledby="catalog-tree-title">
+    <h2 id="catalog-tree-title">Категории</h2>
+    <nav id="catalog-tree" aria-label="Дерево категорий">
+      <button id="catalog-all" class="catalog-tree__choice" type="button" aria-pressed="true">Все товары</button>
+      <button id="catalog-uncategorized" class="catalog-tree__choice" type="button" aria-pressed="false">Без категории</button>
+      <div id="catalog-branches"></div>
     </nav>
-  </header>
-  <main class="catalog__main">
-    <h1>Каталог товаров</h1>
-    <div class="catalog__layout">
-      <aside class="catalog__sidebar" aria-labelledby="catalog-tree-title">
-        <h2 id="catalog-tree-title">Категории</h2>
-        <nav id="catalog-tree" aria-label="Дерево категорий">
-          <button id="catalog-all" class="catalog-tree__choice" type="button" aria-pressed="true">Все товары</button>
-          <button id="catalog-uncategorized" class="catalog-tree__choice" type="button" aria-pressed="false">Без категории</button>
-          <div id="catalog-branches"></div>
-        </nav>
-      </aside>
-      <section class="catalog-results" aria-labelledby="catalog-collection">
-        <div class="catalog-results__heading">
-          <h2 id="catalog-collection">Все товары</h2>
-          <p id="catalog-total" role="status"></p>
-        </div>
-        <form id="catalog-filters" class="catalog-results__filters">
-          <label>Поиск<input id="catalog-search" name="q" type="search" maxlength="200" placeholder="Наименование или артикул"></label>
-          <button type="submit" class="button--primary">Найти</button>
-          <label>Производитель<select id="catalog-manufacturer" name="manufacturer_id"><option value="">Все производители</option></select></label>
-          <label>Сортировка<select id="catalog-sort" name="sort">
-            <option value="name_asc">По названию А–Я</option>
-            <option value="name_desc">По названию Я–А</option>
-            <option value="mpn_asc">По артикулу</option>
-            <option value="created_desc">Сначала новые</option>
-          </select></label>
-        </form>
-        <p id="catalog-error" class="catalog__error" role="alert" hidden></p>
-        <div class="catalog-results__scroll">
-          <table class="catalog-results__table">
-            <caption class="catalog__sr-only">Товары по выбранным фильтрам</caption>
-            <thead><tr><th scope="col">Наименование</th><th scope="col">Артикул</th><th scope="col">Производитель</th><th scope="col">Категория</th><th scope="col">Продавцы</th><th scope="col">Историческая цена</th></tr></thead>
-            <tbody id="catalog-products"></tbody>
-          </table>
-        </div>
-        <p class="catalog-results__empty" id="catalog-empty" hidden>Товары не найдены</p>
-        <div class="catalog-results__pagination">
-          <button type="button" id="catalog-prev" disabled>Назад</button>
-          <span id="catalog-page" aria-live="polite"></span>
-          <button type="button" id="catalog-next" disabled>Далее</button>
-        </div>
-      </section>
-      <aside id="catalog-card" class="catalog-card" aria-labelledby="catalog-card-title" hidden>
-        <div class="catalog-card__heading">
-          <h2 id="catalog-card-title" tabindex="-1">Товар</h2>
-          <button id="catalog-close" type="button">Закрыть</button>
-        </div>
-        <p id="catalog-card-status" role="status"></p>
-        <div id="catalog-card-body" hidden>
-          <p id="catalog-category-path" class="catalog-card__category"></p>
-          <dl id="catalog-identity" class="catalog-card__badges"></dl>
-          <div id="catalog-features"></div>
-          <section>
-            <div class="catalog-card__section-heading"><h3>Предложения продавцов</h3><span id="catalog-offers-count" class="muted"></span></div>
-            <p class="muted">Исторические цены. Актуальная цена неизвестна.</p>
-            <div id="catalog-offers"></div>
-            <button id="catalog-more-offers" type="button" hidden>Ещё продавцы</button>
-          </section>
-          <details id="catalog-ksr"><summary>Сметно-нормативные справочники</summary><dl id="catalog-ksr-facts" class="catalog-card__facts"></dl></details>
-          <details id="catalog-extra" hidden><summary>Дополнительные характеристики</summary><dl id="catalog-extra-facts" class="catalog-card__facts"></dl></details>
-          <details id="catalog-source-records" hidden><summary>Исходные записи</summary><div id="catalog-links"></div></details>
-        </div>
-      </aside>
+  </aside>
+  <section class="catalog-results panel" aria-labelledby="catalog-collection">
+    <div class="catalog-results__heading">
+      <h2 id="catalog-collection">Все товары</h2>
+      <p id="catalog-total" role="status"></p>
     </div>
-  </main>
-</body>
-</html>
+    <form id="catalog-filters" class="catalog-results__filters">
+      <label>Поиск<input id="catalog-search" name="q" type="search" maxlength="200" placeholder="Наименование или артикул"></label>
+      <button type="submit" class="button--primary">Найти</button>
+      <label>Производитель<select id="catalog-manufacturer" name="manufacturer_id"><option value="">Все производители</option></select></label>
+      <label>Сортировка<select id="catalog-sort" name="sort">
+        <option value="name_asc">По названию А–Я</option>
+        <option value="name_desc">По названию Я–А</option>
+        <option value="mpn_asc">По артикулу</option>
+        <option value="created_desc">Сначала новые</option>
+      </select></label>
+    </form>
+    <p id="catalog-error" class="catalog__error" role="alert" hidden></p>
+    <div class="table-wrap catalog-results__scroll" role="region" aria-label="Таблица каталога" tabindex="0">
+      <table class="catalog-results__table">
+        <caption class="visually-hidden">Товары по выбранным фильтрам</caption>
+        <thead><tr><th scope="col">Наименование</th><th scope="col">Артикул</th><th scope="col">Производитель</th><th scope="col">Категория</th><th scope="col">Продавцы</th><th scope="col">Историческая цена</th></tr></thead>
+        <tbody id="catalog-products"></tbody>
+      </table>
+    </div>
+    <p class="catalog-results__empty" id="catalog-empty" hidden>Товары не найдены</p>
+    <div class="pagination catalog-results__pagination">
+      <button type="button" id="catalog-prev" disabled>Назад</button>
+      <span id="catalog-page" aria-live="polite"></span>
+      <button type="button" id="catalog-next" disabled>Далее</button>
+    </div>
+  </section>
+  <aside id="catalog-card" class="catalog-card panel" aria-labelledby="catalog-card-title" hidden>
+    <div class="catalog-card__heading">
+      <h2 id="catalog-card-title" tabindex="-1">Товар</h2>
+      <button id="catalog-close" type="button">Закрыть</button>
+    </div>
+    <p id="catalog-card-status" role="status"></p>
+    <div id="catalog-card-body" hidden>
+      <p id="catalog-category-path" class="catalog-card__category"></p>
+      <dl id="catalog-identity" class="catalog-card__badges"></dl>
+      <div id="catalog-features"></div>
+      <section>
+        <div class="catalog-card__section-heading"><h3>Предложения продавцов</h3><span id="catalog-offers-count" class="muted"></span></div>
+        <p class="muted">Исторические цены. Актуальная цена неизвестна.</p>
+        <div id="catalog-offers"></div>
+        <button id="catalog-more-offers" type="button" hidden>Ещё продавцы</button>
+      </section>
+      <details id="catalog-ksr"><summary>Сметно-нормативные справочники</summary><dl id="catalog-ksr-facts" class="catalog-card__facts"></dl></details>
+      <details id="catalog-extra" hidden><summary>Дополнительные характеристики</summary><dl id="catalog-extra-facts" class="catalog-card__facts"></dl></details>
+      <details id="catalog-source-records" hidden><summary>Исходные записи</summary><div id="catalog-links"></div></details>
+    </div>
+  </aside>
+</div>
+{% endblock %}

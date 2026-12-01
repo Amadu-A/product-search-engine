@@ -1,5 +1,7 @@
 /* app/presentation/static/css/style.css */
 @import url("./base.css");
+@import url("./navigation.css");
 @import url("./workspace.css");
 @import url("./upload.css");
 @import url("./catalog.css");
+@import url("./records.css");
