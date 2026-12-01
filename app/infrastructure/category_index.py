@@ -314,7 +314,7 @@ class CategoryIndex:
         """RRF dense/lexical с разрешёнными предками и обязательной SQL-проверкой UUID."""
         rows = [
             r
-            for r in self.store.categories()
+            for r in self.store.index_snapshot()[1]
             if r["is_active"]
             and r["ancestors_active"]
             and r["is_assignable"]

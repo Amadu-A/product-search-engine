@@ -120,7 +120,14 @@ def test_hierarchy_stops_on_broader_and_rejects_wrong_use(catalog, tmp_path, mon
         "leaf",
     )
     tray = catalog.create_category(
-        {"name": "Лотки кабельные", "parent_id": root["id"], "reason": "Фикстура"}, "test", "tray"
+        {
+            "name": "Лотки кабельные",
+            "parent_id": root["id"],
+            "reason": "Фикстура",
+            "exclusions": "Лоток почкообразный",
+        },
+        "test",
+        "tray",
     )
     catalog.index.sync()
 
@@ -136,15 +143,6 @@ def test_hierarchy_stops_on_broader_and_rejects_wrong_use(catalog, tmp_path, mon
 
     def answer(step, values):
         """Модель выбирает широкую ветку и ошибается на омониме «лоток»."""
-        if step == 2 and "Лоток" in values["answer_1_json"]["source_product_name"]:
-            return {
-                "status": "no_suitable_category",
-                "category_id": None,
-                "selection_type": "none",
-                "reason": "Назначение изделия не подтверждает кабельную ветку",
-                "supporting_evidence_ids": [],
-                "compared_candidate_ids": [],
-            }
         if step != 3:
             return original(step, values)
         current = values["current_category_json"]
@@ -184,7 +182,7 @@ def test_hierarchy_stops_on_broader_and_rejects_wrong_use(catalog, tmp_path, mon
         events = unit.events(job, 0)
         assert len([event for event in events if event["type"] == "classification.fallback"]) == 2
         decisions = unit.all("classification_decisions")
-        assert any("purpose_conflict" in decision["evidence"] for decision in decisions)
+        assert all(str(decision["category_id"]) != tray["id"] for decision in decisions)
 
 
 @pytest.mark.integration
@@ -276,19 +274,17 @@ def test_approved_category_exclusion(name, conflict):
 
 @pytest.mark.integration
 def test_bath_accessories_are_not_grounded_by_the_shape_of_a_tray(catalog):
-    """Вид изделия сам по себе не подтверждает узкое назначение выбранной ветки."""
+    """Утверждённые исключения категории ванной отклоняют медицинское изделие."""
     candidate = {
         "category_id": "candidate-from-tree",
         "path_names": ["Сантехника", "Аксессуары для ванной комнаты"],
-        "review_status": "provisional",
+        "review_status": "approved",
+        "exclusions": "Лоток почкообразный",
     }
-    result = catalog.classifier.verify_hierarchy(
-        CategorySelection(category=candidate, strategy="hierarchical"),
-        {"name": "Лоток почкообразный"},
-        {"product_type": "Лоток почкообразный", "purpose": None, "applications": []},
-    )
+    result = CategorySelection(category=candidate, strategy="hierarchical")
+    catalog.classifier.check_exclusions(result, {"name": "Лоток почкообразный"})
     assert result.category is None
-    assert result.reason == "Исходные сведения не подтверждают назначение ветки"
+    assert result.reason.startswith("Утверждённое исключение")
 
 
 def test_review_suggestions_use_only_compared_and_not_rejected_categories():
@@ -326,66 +322,11 @@ def test_review_suggestions_use_only_compared_and_not_rejected_categories():
 
 
 @pytest.mark.integration
-def test_scope_check_can_accept_valid_parent_of_overly_narrow_choice(catalog, monkeypatch):
-    """Ответ 2 сравнивает подтверждённую широкую категорию с ошибочным узким выбором."""
-    root = catalog.create_category({"name": "Электрика", "reason": "Фикстура"}, "test", "electric")
-    wires = catalog.create_category(
-        {"name": "Кабель и провод", "parent_id": root["id"], "reason": "Фикстура"},
-        "test",
-        "wires",
-    )
-    power = catalog.create_category(
-        {"name": "Силовой кабель", "parent_id": wires["id"], "reason": "Фикстура"},
-        "test",
-        "power",
-    )
-    rows = catalog.store.categories()
-    candidate = candidate_view(next(row for row in rows if str(row["id"]) == power["id"]))
-
-    def compare(step, values):
-        """Не подтверждает подтип, для которого в наименовании недостаточно сведений."""
-        assert step == 2
-        options = values["category_candidates_json"]
-        allowed = [entry["category_id"] for entry in options]
-        if allowed == [power["id"]]:
-            return {
-                "status": "no_suitable_category",
-                "category_id": None,
-                "selection_type": "none",
-                "reason": "Силовой тип не подтверждён",
-                "supporting_evidence_ids": [],
-                "compared_candidate_ids": allowed,
-            }
-        assert allowed == [wires["id"]]
-        return {
-            "status": "selected",
-            "category_id": wires["id"],
-            "selection_type": "broader",
-            "reason": "Это кабель, подтип не подтверждён",
-            "supporting_evidence_ids": ["raw_name"],
-            "compared_candidate_ids": allowed,
-        }
-
-    monkeypatch.setattr(catalog.inference, "mock_answer", compare)
-    with catalog.inference.budget() as usage:
-        result = catalog.classifier.verify_hierarchy(
-            CategorySelection(category=candidate, selection_type="exact", strategy="hierarchical"),
-            {"name": "Кабель связи"},
-            {"product_type": "Кабель", "evidence_ids": ["raw_name"], "attributes": []},
-            rows,
-        )
-    assert result.category["category_id"] == wires["id"]
-    assert result.selection_type == "broader"
-    assert usage["vlm_requests"] == 2
-    assert result.evidence["semantic_check_declined_ids"] == [power["id"]]
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("excluded", [False, True])
-def test_combined_checks_hybrid_then_descends_or_falls_back(
+def test_combined_uses_valid_hybrid_or_falls_back_on_exclusion(
     catalog, tmp_path, monkeypatch, excluded
 ):
-    """Широкий узел уточняется, утверждённое исключение запускает обход от корня."""
+    """Годная общая категория принимается сразу, исключение запускает обход."""
     name = "Кабель силовой ВВГнг"
     root = catalog.create_category(
         {
@@ -396,7 +337,7 @@ def test_combined_checks_hybrid_then_descends_or_falls_back(
         "test",
         "root",
     )
-    leaf = catalog.create_category(
+    catalog.create_category(
         {"name": "Силовой кабель", "parent_id": root["id"], "reason": "Фикстура"},
         "test",
         "leaf",
@@ -416,16 +357,13 @@ def test_combined_checks_hybrid_then_descends_or_falls_back(
         if excluded:
             assert current is None and root["id"] not in options
             return {"action": "no_match", "category_id": None, "reason": "Ветка исключена"}
-        if current["category_id"] == root["id"]:
-            assert options == {leaf["id"]}
-            return {"action": "select_child", "category_id": leaf["id"], "reason": "Тип кабеля"}
-        return {"action": "select_current", "category_id": leaf["id"], "reason": "Тип кабеля"}
+        pytest.fail("Дополнительный ответ не нужен после корректного гибридного выбора")
 
     monkeypatch.setattr(catalog.inference, "mock_answer", answer)
     job = run_import(catalog, input_file(tmp_path, [{"name": name}]))
     item = catalog.report(job)["items"][0]
-    assert calls
-    assert item["category_id"] == (None if excluded else leaf["id"])
+    assert bool(calls) is excluded
+    assert item["category_id"] == (None if excluded else root["id"])
     with catalog.store.transaction() as unit:
         evidence = unit.all("classification_decisions")[0]["evidence"]
         assert evidence["vlm_requests"] <= catalog.settings.classification_vlm_budget
@@ -611,3 +549,31 @@ def test_inactive_manual_category_on_existing_product_is_preserved(catalog, tmp_
     assert later["status"] == "needs_review" and later["product_id"] == row["product_id"]
     with catalog.store.transaction() as unit:
         assert str(unit.get("products", row["product_id"])["category_id"]) == category_id
+
+
+@pytest.mark.parametrize("embedding", [False, True])
+def test_model_revision_ignores_response_timestamp(embedding):
+    """Разные процессы используют один ключ кэша и поколение индекса для тех же весов."""
+    settings = Settings(inference_mode="live")
+    logical = settings.shared_embedding_model if embedding else settings.shared_vlm_model
+    sample = {"id": logical, "root": "/model-snapshot/one", "created": 100}
+
+    def models(request):
+        """Возвращает метаданные одного логического shared endpoint."""
+        assert request.url.path == "/v1/models"
+        return httpx.Response(200, json={"data": [sample]})
+
+    client = SharedInference(settings)
+    attribute = "embedding_revision" if embedding else "model_revision"
+    with httpx.Client(transport=httpx.MockTransport(models)) as transport:
+        client.client = transport
+        client.ensure_revision(embedding)
+        first = getattr(client, attribute)
+        client.probe_times.clear()
+        sample["created"] = 200
+        client.ensure_revision(embedding)
+        assert getattr(client, attribute) == first
+        client.probe_times.clear()
+        sample["root"] = "/model-snapshot/two"
+        client.ensure_revision(embedding)
+        assert getattr(client, attribute) != first

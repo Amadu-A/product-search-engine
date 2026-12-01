@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     http_retries: int = Field(default=2, ge=0, le=3)
     taxonomy_max_nodes: int = Field(default=20000, ge=1, le=100000)
     taxonomy_max_depth: int = Field(default=32, ge=1, le=128)
+    taxonomy_auto_branch_daily_limit: int = Field(default=30, ge=1, le=200)
+    import_item_concurrency: int = Field(default=2, ge=1, le=3)
     artifact_dir: Path = Path(".tmp/taxonomy")
     permission_file: Path = Path(".tmp/taxonomy/permission.json")
     report_file: Path = Path(".tmp/reports/petrovich_taxonomy_import.md")

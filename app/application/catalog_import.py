@@ -5,6 +5,7 @@ import hashlib
 import shutil
 import threading
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -42,6 +43,7 @@ from app.domain.catalog import (
     raw_type_understanding,
 )
 from app.domain.product_identity import identity_key, identity_profile
+from app.domain.resource_matching import resolve_ksr
 
 
 class CatalogImport:
@@ -55,11 +57,15 @@ class CatalogImport:
         index: CategorySearch,
         queue: JobQueue,
         settings,
+        ksr=None,
     ):
         """Внедряет порты без создания соединений в domain/application."""
         self.store, self.parser, self.inference = store, parser, inference
         self.index, self.queue, self.settings = index, queue, settings
-        self.classifier = CategoryClassifier(store, index, inference, settings.taxonomy_max_depth)
+        self.ksr = ksr
+        self.classifier = CategoryClassifier(
+            store, index, inference, settings.taxonomy_max_depth, ksr
+        )
 
     def upload(
         self,
@@ -408,98 +414,105 @@ class CatalogImport:
         """Обрабатывает durable строки; exception одной позиции не уничтожает соседние."""
         with self.store.transaction() as unit:
             job = unit.get("ingest_jobs", job_id)
+        if job["operation"] == "ksr":
+            self.process_ksr(job["id"])
+            return
+        with self.store.transaction() as unit:
             self.source_status(unit, job_id, "running")
             items = sorted(
                 unit.all("ingest_job_items", job_id=job["id"]),
                 key=lambda i: (str(i["file_id"]), i["item_position"]),
             )
-        for item in items:
-            with self.store.transaction() as unit:
-                current_job = unit.get("ingest_jobs", job_id)
-                if current_job["cancel_requested"]:
-                    unit.update(
-                        "ingest_jobs", job_id, status="canceled", finished_at=datetime.now(UTC)
-                    )
-                    self.source_status(unit, job_id, "cancelled")
-                    unit.event(
-                        current_job["id"], "job.canceled", "Импорт остановлен; checkpoint сохранён"
-                    )
-                    return
-                current = unit.get("ingest_job_items", item["id"])
-            if current["status"] in TERMINAL_ITEMS:
-                continue
-            try:
-                with self.store.record_lock(current["normalized_record_id"]):
-                    with self.store.transaction() as unit:
-                        current = unit.get("ingest_job_items", item["id"])
-                    if current["status"] not in TERMINAL_ITEMS:
-                        self.process_item(current)
-            except (CatalogError, DependencyUnavailable) as error:
-                issue_code = (
-                    "invalid_output"
-                    if isinstance(error, InvalidModelOutput)
-                    else "inference_unavailable"
-                    if isinstance(error, DependencyUnavailable)
-                    else "taxonomy_changed"
-                )
+        pending = [item for item in items if item["status"] not in TERMINAL_ITEMS]
+        size = self.settings.import_item_concurrency
+        with ThreadPoolExecutor(max_workers=size) as pool:
+            for start in range(0, len(pending), size):
                 with self.store.transaction() as unit:
-                    fresh = unit.get("ingest_job_items", item["id"], lock=True)
-                    if fresh["processing_version"] != current["processing_version"]:
-                        continue
-                    unit.update(
-                        "ingest_job_items",
-                        item["id"],
-                        status="needs_review",
-                        issue_codes=sorted(
-                            (set(current["issue_codes"]) - {"reclassify_requested"}) | {issue_code}
-                        ),
-                    )
-                    unit.event(
-                        UUID(job_id),
-                        "item.needs_review",
-                        str(error)[:250],
-                        item_id=item["id"],
-                        level="warning",
-                    )
-            except Exception as error:
-                with self.store.transaction() as unit:
-                    fresh = unit.get("ingest_job_items", item["id"], lock=True)
-                    if fresh["processing_version"] != current["processing_version"]:
-                        continue
-                    unit.update(
-                        "ingest_job_items",
-                        item["id"],
-                        status="error",
-                        issue_codes=sorted(
-                            (set(current["issue_codes"]) - {"reclassify_requested"})
-                            | {"processing_error"}
-                        ),
-                    )
-                    unit.event(
-                        UUID(job_id),
-                        "item.error",
-                        f"Ошибка обработки: {type(error).__name__}; raw сохранён",
-                        item_id=item["id"],
-                        level="error",
-                    )
+                    if unit.get("ingest_jobs", job_id)["cancel_requested"]:
+                        break
+                list(pool.map(self.process_checkpoint, pending[start : start + size]))
         with self.store.transaction() as unit:
-            counts = unit.refresh_counts(UUID(job_id))
-            job = unit.get("ingest_jobs", job_id)
+            counts = unit.refresh_counts(UUID(str(job_id)))
+            job = unit.get("ingest_jobs", job_id, lock=True)
+            canceled = job["cancel_requested"]
             status = (
-                "completed_with_issues"
-                if counts["needs_review_count"]
-                or counts["error_count"]
-                or counts["taxonomy_gap_count"]
+                "canceled"
+                if canceled
+                else "completed_with_issues"
+                if (
+                    counts["needs_review_count"]
+                    or counts["error_count"]
+                    or counts["taxonomy_gap_count"]
+                )
                 else "completed"
             )
             unit.update("ingest_jobs", job_id, status=status, finished_at=datetime.now(UTC))
-            self.source_status(unit, job_id, "completed")
+            self.source_status(unit, job_id, "cancelled" if canceled else "completed")
             unit.event(
                 job["id"],
-                "job.completed",
-                "Обработка завершена",
+                "job.canceled" if canceled else "job.completed",
+                "Импорт остановлен, прогресс сохранён" if canceled else "Обработка завершена",
                 data=counts,
             )
+
+    def process_checkpoint(self, current: dict) -> None:
+        """Завершает одну позицию под прежней блокировкой исходника."""
+        item = current
+        job_id = current["job_id"]
+        try:
+            with self.store.record_lock(current["normalized_record_id"]):
+                with self.store.transaction() as unit:
+                    current = unit.get("ingest_job_items", item["id"])
+                if current["status"] not in TERMINAL_ITEMS:
+                    self.process_item(current)
+        except (CatalogError, DependencyUnavailable) as error:
+            issue_code = (
+                "invalid_output"
+                if isinstance(error, InvalidModelOutput)
+                else "inference_unavailable"
+                if isinstance(error, DependencyUnavailable)
+                else "taxonomy_changed"
+            )
+            with self.store.transaction() as unit:
+                fresh = unit.get("ingest_job_items", item["id"], lock=True)
+                if fresh["processing_version"] != current["processing_version"]:
+                    return
+                unit.update(
+                    "ingest_job_items",
+                    item["id"],
+                    status="needs_review",
+                    issue_codes=sorted(
+                        (set(current["issue_codes"]) - {"reclassify_requested"}) | {issue_code}
+                    ),
+                )
+                unit.event(
+                    job_id,
+                    "item.needs_review",
+                    str(error)[:250],
+                    item_id=item["id"],
+                    level="warning",
+                )
+        except Exception as error:
+            with self.store.transaction() as unit:
+                fresh = unit.get("ingest_job_items", item["id"], lock=True)
+                if fresh["processing_version"] != current["processing_version"]:
+                    return
+                unit.update(
+                    "ingest_job_items",
+                    item["id"],
+                    status="error",
+                    issue_codes=sorted(
+                        (set(current["issue_codes"]) - {"reclassify_requested"})
+                        | {"processing_error"}
+                    ),
+                )
+                unit.event(
+                    job_id,
+                    "item.error",
+                    f"Ошибка обработки: {type(error).__name__}; raw сохранён",
+                    item_id=item["id"],
+                    level="error",
+                )
 
     def stage(self, item: dict, status: str) -> None:
         """Фиксирует реальный текущий шаг, не держа SQL-транзакцию во время inference."""
@@ -511,7 +524,6 @@ class CatalogImport:
             }
             norm = unit.get("normalized_records", item["normalized_record_id"])
             unit.update("ingest_job_items", item["id"], status=status)
-            unit.update("ingest_jobs", item["job_id"], status="running")
             unit.event(
                 item["job_id"],
                 "item.stage",
@@ -616,7 +628,8 @@ class CatalogImport:
                 raise
             usage["understanding_origin"] = "raw_name"
         if reclassify and product:
-            self.classify_saved(item, norm, product, answer, usage)
+            with self.store.record_lock(f"classification:{product['id']}"):
+                self.classify_saved(item, norm, product, answer, usage)
             return
         if (
             answer["status"] != "recognized"
@@ -711,7 +724,7 @@ class CatalogImport:
                 previous = [
                     row
                     for row in unit.all("product_understandings", normalized_record_id=norm["id"])
-                    if row["status"] in {"recognized", "insufficient_evidence"}
+                    if row["status"] == "recognized"
                     and row["answer_json"]
                     and row["model_revision"].startswith("mock") == (self.inference.mode == "mock")
                 ]
@@ -723,7 +736,8 @@ class CatalogImport:
                 cached = unit.all(
                     "product_understandings", normalized_record_id=norm["id"], **provenance
                 )
-            if cached and cached[0]["status"] in {"recognized", "insufficient_evidence"}:
+            reusable = {"recognized"} if saved else {"recognized", "insufficient_evidence"}
+            if cached and cached[0]["status"] in reusable:
                 return cached[0]["answer_json"]
             result = self.inference.answer(1, values)
         except (InvalidModelOutput, DependencyUnavailable) as error:
@@ -798,9 +812,12 @@ class CatalogImport:
             return
         if self.assign_existing(item, norm, product_id, fields, answer):
             return
-        if product_id and "reclassify_requested" not in item["issue_codes"]:
+        if product_id:
             with self.store.transaction() as unit:
-                saved_category = unit.reusable_product_classification(product_id)
+                after = None
+                if "reclassify_requested" in item["issue_codes"]:
+                    after = unit.get("ingest_jobs", item["job_id"])["operation_started_at"]
+                saved_category = unit.reusable_product_classification(product_id, after)
                 if saved_category:
                     self.inherit_unresolved_category(unit, item, saved_category)
                     return
@@ -819,11 +836,12 @@ class CatalogImport:
             with self.store.transaction() as unit:
                 unit.event(item["job_id"], kind, message, item_id=item["id"], data=data)
 
-        result = self.classifier.select(
-            fields, {key: value for key, value in answer.items() if key != "identifiers"}, emit
-        )
+        result = self.classifier.select(fields, answer, emit)
         with self.store.transaction() as unit:
-            unit.freeze_taxonomy()
+            if result.proposal:
+                unit.lock_taxonomy_change()
+            else:
+                unit.freeze_taxonomy()
             fresh = unit.get("ingest_job_items", item["id"], lock=True)
             if fresh["processing_version"] != item["processing_version"]:
                 return
@@ -831,6 +849,8 @@ class CatalogImport:
             if existing and existing["status"] == "retired":
                 self.finish_item(unit, item, "needs_review", product_id=product_id)
                 return
+            if product_id and result.ksr and self.ksr:
+                self.ksr.save(unit, product_id, result.ksr)
             if (
                 existing
                 and existing["category_id"]
@@ -864,6 +884,32 @@ class CatalogImport:
                 result.reason = "При записи обнаружено утверждённое исключение категории"
                 result.unresolved = True
                 row = None
+            if result.proposal and (
+                not chosen
+                or (
+                    row
+                    and result.selection_type == "broader"
+                    and result.proposal["parent_id"] == chosen["category_id"]
+                )
+            ):
+                created, note = unit.automatic_category(
+                    result.proposal,
+                    fields,
+                    answer,
+                    result.ksr,
+                    result.provenance.get("model_revision"),
+                    self.settings.taxonomy_auto_branch_daily_limit,
+                )
+                unit.event(
+                    item["job_id"],
+                    "classification.expansion",
+                    note,
+                    item_id=item["id"],
+                    level="info" if created else "warning",
+                )
+                if created:
+                    row = created
+                    result.selection_type = "exact"
             evidence = {
                 **result.evidence,
                 **usage,
@@ -1258,13 +1304,22 @@ class CatalogImport:
             )
         )
 
-    def reclassify(self, job_id, apply: bool = False, *, only_remaining: bool = False) -> dict:
+    def reclassify(
+        self, job_id, apply: bool = False, *, only_remaining: bool = False, scope=None
+    ) -> dict:
         """Ставит прежние нерешённые позиции в очередь без чтения файлов и matching."""
         with self.store.transaction() as unit:
             job = unit.get("ingest_jobs", job_id, lock=apply)
             if job["status"] not in {"completed", "completed_with_issues"}:
                 raise ConflictError("Повторная классификация доступна после завершения задания")
-            items = unit.reclassification_items(job["id"], only_remaining)
+            if (
+                apply
+                and self.inference.mode == "live"
+                and not unit.all("ksr_versions", active=True)
+            ):
+                raise ConflictError("Сначала импортируйте и проиндексируйте справочник КСР")
+            selected_scope = scope or (None if only_remaining else "all")
+            items = unit.reclassification_items(job["id"], only_remaining, selected_scope)
             if apply:
                 items = [item for item in items if unit.queue_reclassification(item)]
             if apply and items:
@@ -1274,6 +1329,9 @@ class CatalogImport:
                     status="queued",
                     cancel_requested=False,
                     finished_at=None,
+                    operation="reclassify",
+                    operation_total=len(items),
+                    operation_started_at=datetime.now(UTC),
                 )
                 unit.event(
                     job["id"],
@@ -1284,6 +1342,120 @@ class CatalogImport:
         if apply and items:
             self.notify_worker(job_id)
         return {"id": str(job_id), "eligible": len(items), "queued": bool(apply and items)}
+
+    def ksr_backfill(self, job_id, apply=False) -> dict:
+        """Ставит распределённые Product в существующую очередь без повторного импорта."""
+        with self.store.transaction() as unit:
+            job = unit.get("ingest_jobs", job_id, lock=apply)
+            if job["status"] not in {"completed", "completed_with_issues"}:
+                raise ConflictError("Определение КСР доступно после завершения импорта")
+            versions = unit.all("ksr_versions", active=True)
+            if not versions:
+                raise ConflictError("Сначала импортируйте и проиндексируйте справочник КСР")
+            count = unit.ksr_targets(job["id"], versions[0]["id"], apply)
+            if apply and count:
+                unit.update(
+                    "ingest_jobs",
+                    job["id"],
+                    operation="ksr",
+                    operation_total=count,
+                    operation_started_at=datetime.now(UTC),
+                    status="queued",
+                    cancel_requested=False,
+                    finished_at=None,
+                )
+                unit.event(
+                    job["id"], "job.ksr", "Запрошено определение кодов КСР", data={"count": count}
+                )
+        if apply and count:
+            self.notify_worker(job_id)
+        return {"id": str(job_id), "eligible": count, "queued": bool(apply and count)}
+
+    def process_ksr(self, job_id):
+        """Выполняет сохранённые checkpoints в текущем worker и обновляет только КСР."""
+        with self.store.transaction() as unit:
+            pending = unit.all("ingest_ksr_items", job_id=job_id, status="pending")
+        size = self.settings.import_item_concurrency
+        with ThreadPoolExecutor(max_workers=size) as pool:
+            for start in range(0, len(pending), size):
+                with self.store.transaction() as unit:
+                    if unit.get("ingest_jobs", job_id)["cancel_requested"]:
+                        break
+                list(pool.map(self.process_ksr_target, pending[start : start + size]))
+        with self.store.transaction() as unit:
+            job = unit.get("ingest_jobs", job_id, lock=True)
+            progress = unit.operation_progress(job)
+            status = (
+                "canceled"
+                if job["cancel_requested"]
+                else ("completed_with_issues" if progress["operation_errors"] else "completed")
+            )
+            unit.update("ingest_jobs", job_id, status=status, finished_at=datetime.now(UTC))
+            unit.event(job_id, "job.ksr_finished", "Определение КСР завершилось", data=progress)
+
+    def process_ksr_target(self, target):
+        """Определяет только нормативное соответствие по сохранённому описанию."""
+        product_id = target["product_id"]
+        try:
+            with self.store.transaction() as unit:
+                product = unit.get("products", product_id)
+            fields = {"name": product["canonical_name"], "unit": product["unit_code"]}
+            answer = (
+                product["attributes"].get("understanding")
+                or raw_type_understanding(fields)
+                or {
+                    "product_type": product["product_type"],
+                    "evidence_ids": [],
+                    "attributes": [],
+                }
+            )
+            with self.inference.budget():
+                context = self.ksr.candidates(fields, answer)
+                if not context or context["version_id"] != str(target["version_id"]):
+                    raise ConflictError("Версия КСР изменилась")
+                reply = (
+                    self.inference.answer(
+                        2,
+                        {
+                            "answer_1_json": {
+                                **answer,
+                                "ksr_candidates": context,
+                                "ksr_only": True,
+                                "source_product_name": fields["name"],
+                            },
+                            "category_candidates_json": [],
+                        },
+                    )["answer_json"]
+                    if context["groups"]
+                    else {}
+                )
+                selection = resolve_ksr(context, reply, fields, answer)
+            with self.store.transaction() as unit:
+                product = unit.get("products", product_id, lock=True)
+                if (
+                    product["category_id"]
+                    and product["status"] != "retired"
+                    and not self.ksr.save(unit, product_id, selection)
+                ):
+                    raise ConflictError("Версия КСР изменилась")
+                self.finish_ksr_target(unit, target)
+        except (CatalogError, DependencyUnavailable) as failure:
+            with self.store.transaction() as unit:
+                self.finish_ksr_target(unit, target, str(failure)[:250])
+
+    @staticmethod
+    def finish_ksr_target(unit, target, error=None):
+        """Сохраняет checkpoint вместе с нормативным решением и событием."""
+        unit.update(
+            "ingest_ksr_items", target["id"], status="error" if error else "done", error=error
+        )
+        unit.event(
+            target["job_id"],
+            "job.ksr_progress",
+            error or "Проверено соответствие КСР",
+            level="warning" if error else "info",
+            data={"product_id": str(target["product_id"])},
+        )
 
     def archive_product(self, product_id, actor: str, key: str) -> dict:
         """Убирает Product из каталога, оставляя связи со строками и решениями."""
@@ -1334,48 +1506,27 @@ class CatalogImport:
         return result
 
     def control(self, job_id, action: str) -> dict:
-        """Cancel сохраняет checkpoints; resume явно повторяет только технические ошибки."""
+        """Останавливает или продолжает текущую операцию с её контрольной точки."""
         with self.store.transaction() as unit:
             job = unit.get("ingest_jobs", job_id, lock=True)
             if action == "cancel":
                 if job["status"] in TERMINAL_JOBS:
                     return json_value(job)
                 status = "cancel_requested" if job["status"] == "running" else "canceled"
-                if status == "canceled":
+                if status == "canceled" and job["operation"] != "ksr":
                     self.source_status(unit, job_id, "cancelled")
                 unit.update("ingest_jobs", job_id, status=status, cancel_requested=True)
             elif action == "resume":
-                if job["status"] not in TERMINAL_JOBS:
-                    raise ConflictError("Возобновить можно остановленное или завершённое задание")
-                items = unit.all("ingest_job_items", job_id=job["id"])
-                self.source_status(unit, job_id, "pending")
-                for item in items:
-                    if item["status"] == "error" or set(item["issue_codes"]) & {
-                        "inference_unavailable",
-                        "invalid_output",
-                        "processing_error",
-                        "taxonomy_changed",
-                    }:
-                        unit.update(
-                            "ingest_job_items",
-                            item["id"],
-                            status="pending",
-                            issue_codes=[
-                                c
-                                for c in item["issue_codes"]
-                                if c
-                                not in {
-                                    "inference_unavailable",
-                                    "invalid_output",
-                                    "processing_error",
-                                    "taxonomy_changed",
-                                }
-                            ],
-                        )
+                if job["status"] not in {"canceled", "failed"}:
+                    raise ConflictError("Возобновить можно остановленное или прерванное задание")
+                if self.inference.mode == "live" and not unit.all("ksr_versions", active=True):
+                    raise ConflictError("Сначала импортируйте и проиндексируйте справочник КСР")
+                if job["operation"] != "ksr":
+                    self.source_status(unit, job_id, "pending")
                 unit.update(
                     "ingest_jobs",
                     job_id,
-                    status="queued" if items else "preview_ready",
+                    status="queued" if job["total_count"] else "preview_ready",
                     cancel_requested=False,
                     finished_at=None,
                 )
@@ -1394,9 +1545,10 @@ class CatalogImport:
     def job_summary(self, unit, job_id) -> dict:
         """Помечает старый импорт с незаполненным каталогом как завершённый с замечаниями."""
         job = {**unit.get("ingest_jobs", job_id), **unit.assignment_counts(job_id)}
+        job["ksr_ready"] = bool(unit.all("ksr_versions", active=True))
         if job["status"] == "completed" and job["assigned_without_product_count"]:
             job["status"] = "completed_with_issues"
-        return job
+        return {**job, **unit.operation_progress(job)}
 
     def items(self, job_id, status: str | None, query: str, offset: int, limit: int) -> dict:
         """Делегирует SQL pagination без загрузки raw payload всех позиций в браузер."""
@@ -1570,16 +1722,10 @@ class CatalogImport:
             cached = unit.command(actor, key, request)
             if cached:
                 return cached
-            unit.command("category_siblings", str(parent), {})
+            unit.lock_taxonomy_change()
             if parent:
-                row = unit.get("categories", parent, lock=True)
-                if not row["is_active"] or row["review_status"] == "deprecated":
-                    raise CatalogError("Родитель недоступен")
-                parent_path = next(r for r in self.store.categories() if r["id"] == parent)
-                if (
-                    not parent_path["ancestors_active"]
-                    or len(parent_path["path_ids"]) >= self.settings.taxonomy_max_depth
-                ):
+                parent_path = unit.assignable_path(parent, allow_parent=True)
+                if not parent_path or len(parent_path["path_ids"]) >= 4:
                     raise CatalogError("Родительская ветвь неактивна или превышен лимит глубины")
             siblings = unit.all("categories", parent_id=parent)
             if any(normalize_text(c["name"]).casefold() == name.casefold() for c in siblings):
@@ -1599,6 +1745,7 @@ class CatalogImport:
                 semantic_purpose=values.get("purpose"),
                 semantic_exclusions=values.get("exclusions"),
             )
+            unit.add("category_origins", category_id=category_id, origin="manual", reason=reason)
             unit.add(
                 "category_change_sets",
                 action="keep",

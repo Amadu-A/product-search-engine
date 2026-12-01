@@ -291,7 +291,7 @@ def test_unavailable_inference_raw_survives_and_resume(catalog, tmp_path, monkey
         assert unit.all("product_understandings")[0]["status"] == "unavailable"
         assert not unit.all("products")
     monkeypatch.setattr(catalog.inference, "answer", original)
-    catalog.control(identifier, "resume")
+    assert catalog.reclassify(identifier, True, scope="technical")["eligible"] == 1
     assert catalog.store.claim_job(identifier)
     catalog.process(identifier)
     with catalog.store.transaction() as unit:

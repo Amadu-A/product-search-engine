@@ -38,12 +38,19 @@ class JobView(BaseModel):
     not_product_count: int = 0
     archived_not_product_count: int = 0
     technical_error_count: int = 0
+    triage_review_count: int = 0
+    triage_gap_count: int = 0
     needs_review_count: int
     taxonomy_gap_count: int
     error_count: int
     cancel_requested: bool
     created_at: datetime
     mode: Literal["mock", "live"] | None = None
+    operation: Literal["import", "reclassify", "ksr"] = "import"
+    operation_total: int | None = None
+    operation_processed: int | None = None
+    operation_errors: int = 0
+    ksr_ready: bool = False
 
 
 class FileView(BaseModel):
@@ -198,6 +205,7 @@ class ProductDetailView(ProductView):
     source_links: list[SourceLink]
     mark: str | None = None
     series: str | None = None
+    resource_matches: list[dict] = Field(default_factory=list)
 
 
 class ManufacturerView(BaseModel):

@@ -7,7 +7,7 @@ import math
 import re
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from uuid import UUID
@@ -23,9 +23,10 @@ from app.settings import Settings
 class SharedInference:
     """Использует только логические shared-контракты; не запускает собственные модели."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, vlm_slot=None):
         """Загружает неизменённые prompt/schema и ограниченные HTTP timeouts."""
         self.settings = settings
+        self.vlm_slot = vlm_slot
         self.prompts, self.schemas = {}, {}
         for step, name in (
             (1, "product_understanding"),
@@ -77,7 +78,14 @@ class SharedInference:
 
     def request(self, url: str, payload: dict) -> dict:
         """Ограничивает суммарное число одновременных shared inference запросов."""
-        with self.semaphore:
+        distributed = (
+            self.vlm_slot(
+                self.settings.inference_concurrency, self.settings.inference_timeout_seconds
+            )
+            if self.vlm_slot and url.endswith("/chat/completions")
+            else nullcontext()
+        )
+        with self.semaphore, distributed:
             return self._request(url, payload)
 
     @contextmanager
@@ -111,7 +119,12 @@ class SharedInference:
                 return response.json()
             except (httpx.TransportError, httpx.TimeoutException) as error:
                 if attempt == self.settings.inference_retries:
-                    raise DependencyUnavailable("shared inference недоступен") from error
+                    message = (
+                        "Истёк таймаут shared inference"
+                        if isinstance(error, httpx.TimeoutException)
+                        else "shared inference временно недоступен"
+                    )
+                    raise DependencyUnavailable(message) from error
                 time.sleep(min(2**attempt, 4))
             except (httpx.HTTPStatusError, ValueError) as error:
                 raise DependencyUnavailable("shared inference отклонил контракт запроса") from error
@@ -153,7 +166,9 @@ class SharedInference:
             model = next(row for row in response.json()["data"] if row["id"] == logical)
             revision = (
                 "observed-api-"
-                + fingerprint({k: model.get(k) for k in ("id", "root", "created")})[:24]
+                + fingerprint({k: model.get(k) for k in ("id", "root", "parent", "max_model_len")})[
+                    :24
+                ]
             )
             setattr(self, attribute, revision)
             self.probe_times[attribute] = time.monotonic()

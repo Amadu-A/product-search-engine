@@ -108,9 +108,12 @@ class BulkInput(BaseModel):
 class ChangeInput(BaseModel):
     """Предложение изменения дерева; применение выполняется отдельной командой."""
 
-    action: Literal["keep", "remove_child", "remove_parent_reparent", "merge", "deactivate"]
+    action: Literal[
+        "keep", "remove_child", "remove_parent_reparent", "merge", "deactivate", "rename", "move"
+    ]
     category_id: UUID
     target_category_id: UUID | None = None
+    new_name: str | None = Field(default=None, max_length=150)
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -314,10 +317,32 @@ def create_app(service=None) -> FastAPI:
         """Возвращает текущий status и счётчики."""
         return service.job(job_id)
 
+    @app.get("/api/v1/import-jobs/{job_id}/reclassify")
+    def preview_reclassify(
+        job_id: UUID, scope: Literal["review", "gap", "technical", "all"] = "all"
+    ):
+        """Считает подходящие строки без двойного учёта и постановки в очередь."""
+        return service.reclassify(job_id, scope=scope)
+
+    @app.get("/api/v1/ksr/search")
+    def search_ksr(q: str = Query(min_length=1, max_length=300)):
+        """Ищет утверждённую версию КСР по коду, пути и названию ресурса."""
+        return service.ksr.search(q.strip())
+
     @app.post("/api/v1/import-jobs/{job_id}/reclassify", status_code=202)
-    def reclassify(job_id: UUID):
-        """Повторяет автоматическую обработку строк на проверке после завершения задания."""
-        return service.reclassify(job_id, apply=True, only_remaining=True)
+    def reclassify(job_id: UUID, scope: Literal["review", "gap", "technical", "all"] | None = None):
+        """Повторно распределяет выбранный набор обработанных строк."""
+        return service.reclassify(job_id, apply=True, only_remaining=scope is None, scope=scope)
+
+    @app.get("/api/v1/import-jobs/{job_id}/ksr-backfill")
+    def preview_ksr(job_id: UUID):
+        """Считает распределённые Product без решения для активной версии КСР."""
+        return service.ksr_backfill(job_id)
+
+    @app.post("/api/v1/import-jobs/{job_id}/ksr-backfill", status_code=202)
+    def ksr_backfill(job_id: UUID):
+        """Запускает операцию КСР без изменения категорий."""
+        return service.ksr_backfill(job_id, apply=True)
 
     @app.post("/api/v1/import-jobs/{job_id}/archive-not-products")
     def archive_not_products(

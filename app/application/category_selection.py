@@ -1,7 +1,6 @@
 # app/application/category_selection.py
 """Политика выбора категории и ограниченный обход дерева из PostgreSQL."""
 
-import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -13,6 +12,7 @@ from app.domain.catalog import (
     approved_category_exclusion,
     json_value,
 )
+from app.domain.resource_matching import resolve_ksr
 
 Event = Callable[[str, str, dict], None]
 
@@ -95,6 +95,8 @@ class CategorySelection:
     candidates: list[dict] = field(default_factory=list)
     evidence: dict = field(default_factory=dict)
     provenance: dict = field(default_factory=dict)
+    ksr: dict | None = None
+    proposal: dict | None = None
 
 
 class HierarchicalCategorySelector:
@@ -220,27 +222,48 @@ class CategoryClassifier:
     """Общий выбор для импорта, повторной классификации и сравнительного прогона."""
 
     def __init__(
-        self, store: CatalogStore, index: CategorySearch, inference: Understanding, depth: int
+        self,
+        store: CatalogStore,
+        index: CategorySearch,
+        inference: Understanding,
+        depth: int,
+        ksr=None,
     ):
         """Получает готовые адаптеры SQL, гибридного поиска и VLM."""
         self.store, self.index, self.inference = store, index, inference
+        self.ksr = ksr
         self.hierarchy = HierarchicalCategorySelector(inference, depth)
 
     def select(self, fields, answer, emit: Event, strategy="combined") -> CategorySelection:
-        """Проверяет гибридный результат до перехода к обходу или уточнению родителя."""
+        """Проверяет гибридный результат и применяет обход только при отсутствии назначения."""
         if strategy == "hierarchical":
             return self.run_hierarchy(fields, answer, emit)
-        hybrid = self.hybrid(answer, emit)
+        context = self.ksr.candidates(fields, answer) if self.ksr else {}
+        roots = self.store.category_roots() if self.ksr else []
+        hybrid = self.hybrid(answer, emit, ksr=context, fields=fields, roots=roots)
         self.check_exclusions(hybrid, fields)
         if strategy == "hybrid":
             return hybrid
         if hybrid.category is not None:
-            return self.refine_broader(hybrid, fields, answer, emit)
+            return hybrid
         fallback = self.run_hierarchy(fields, answer, emit)
         fallback.evidence = {
             "hybrid": {"reason": hybrid.reason, "candidates": hybrid.candidates, **hybrid.evidence},
             **fallback.evidence,
         }
+        fallback.ksr = hybrid.ksr
+        if not fallback.category and hybrid.technical_failure:
+            fallback.technical_failure = fallback.unresolved = True
+            fallback.reason = hybrid.reason
+        if (
+            fallback.category
+            and hybrid.proposal
+            and hybrid.proposal["parent_id"] == fallback.category["category_id"]
+        ):
+            fallback.selection_type = "broader"
+            fallback.proposal = hybrid.proposal
+        elif not fallback.category and not fallback.technical_failure and not fallback.unresolved:
+            fallback.proposal = hybrid.proposal
         return fallback
 
     def check_exclusions(self, result: CategorySelection, fields: dict) -> None:
@@ -261,117 +284,15 @@ class CategoryClassifier:
         result.reason = reason
         result.unresolved = True
 
-    def refine_broader(self, hybrid, fields, answer, emit: Event) -> CategorySelection:
-        """Даёт модели выбрать из непосредственных потомков широкого назначения."""
-        if hybrid.selection_type != "broader":
-            return hybrid
-        _, rows = self.store.index_snapshot()
-        anchor = hybrid.category
-        if not any(
-            str(row["parent_id"]) == anchor["category_id"]
-            and row["is_active"]
-            and row["review_status"] != "deprecated"
-            for row in rows
-        ):
-            return hybrid
-        emit(
-            "classification.refine",
-            "Проверяю подкатегории широкого выбора",
-            {"path": anchor["path_names"]},
-        )
-        refinement = self.hierarchy.select(rows, fields, answer, emit, anchor)
-        if refinement.category and refinement.category["category_id"] != anchor["category_id"]:
-            self.verify_hierarchy(refinement, fields, answer, rows)
-            if refinement.category and refinement.category["category_id"] != anchor["category_id"]:
-                refinement.evidence["hybrid"] = {"candidates": hybrid.candidates, **hybrid.evidence}
-                return refinement
-        hybrid.evidence["broader_refinement"] = {"reason": refinement.reason, **refinement.evidence}
-        return hybrid
-
-    def verify_hierarchy(self, result, fields, answer, rows=()) -> CategorySelection:
-        """Проверяет выбор обхода и отдельно рассматривает пригодного родителя при отказе."""
-        self.check_exclusions(result, fields)
-        if result.category is None:
-            return result
-        category = result.category
-        parents = category.get("path_ids", [])[1:-1]
-        by_id = {str(row["id"]): row for row in rows if str(row["id"]) in parents}
-        options = [category] + [
-            candidate_view(by_id[key]) for key in reversed(parents) if key in by_id
-        ]
-        options = [
-            option
-            for option in options
-            if option.get("is_assignable", True)
-            and not approved_category_exclusion(fields["name"], option)
-            and self.has_scope_evidence(fields["name"], answer, option)
-        ]
-        if not options:
-            self.reject_selection(result, "Исходные сведения не подтверждают назначение ветки")
-            return result
-        batches = [[category], options[1:]] if options[0] is category else [options]
-        for batch in filter(None, batches):
-            result.evidence["semantic_check_candidates"] = batch
-            try:
-                check = self.inference.answer(
-                    2,
-                    {
-                        "answer_1_json": {**answer, "source_product_name": fields["name"]},
-                        "category_candidates_json": batch,
-                    },
-                )
-            except (InvalidModelOutput, DependencyUnavailable) as error:
-                self.reject_selection(result, str(error))
-                result.technical_failure = True
-                result.evidence.setdefault("semantic_check_issues", []).extend(
-                    getattr(error, "attempts", [])
-                )
-                return result
-            reply = check["answer_json"]
-            result.evidence["semantic_check"] = reply
-            result.evidence.setdefault("semantic_check_issues", []).extend(
-                check.get("attempts", [])
-            )
-            result.reason = reply["reason"]
-            selected = next((c for c in batch if c["category_id"] == reply["category_id"]), None)
-            if reply["status"] == "selected" and selected is not None:
-                result.category = selected
-                if selected is not category:
-                    result.selection_type = "broader"
-                result.candidates = [selected]
-                return result
-            if reply["status"] == "no_suitable_category":
-                result.evidence.setdefault("semantic_check_declined_ids", []).extend(
-                    c["category_id"] for c in batch
-                )
-        self.reject_selection(result, result.reason)
-        return result
-
-    def has_scope_evidence(self, name: str, answer: dict, category: dict) -> bool:
-        """Останавливает догадку о назначении, когда ни изделие, ни ветка не описывают его."""
-        if answer.get("purpose") or answer.get("applications"):
-            return True
-        if category.get("description") or category.get("purpose"):
-            return True
-        branch = " ".join([*category["path_names"], *category.get("aliases", [])])
-        return bool(self.scope_tokens(name) & self.scope_tokens(branch))
-
-    @staticmethod
-    def scope_tokens(text: str) -> set[str]:
-        """Сопоставляет основы, в том числе формы с беглой гласной в суффиксе -ок/-ек."""
-        return {
-            re.sub(r"[ое]к$", "к", word)[:4]
-            for word in re.findall(r"[^\W\d_]{4,}", text.casefold())
-        }
-
     def run_hierarchy(self, fields, answer, emit: Event) -> CategorySelection:
         """Снимает согласованный SQL-снимок перед сетевыми вызовами."""
         emit("classification.fallback", "Поиск по дереву PostgreSQL", {})
         _, rows = self.store.index_snapshot()
         result = self.hierarchy.select(rows, fields, answer, emit)
-        return self.verify_hierarchy(result, fields, answer, rows)
+        self.check_exclusions(result, fields)
+        return result
 
-    def hybrid(self, answer, emit: Event) -> CategorySelection:
+    def hybrid(self, answer, emit: Event, *, ksr=None, fields=None, roots=()) -> CategorySelection:
         """Требует решения VLM по свежему candidate-set, включая широкие категории."""
         candidates, warnings = self.index.candidates(answer)
         result = CategorySelection(candidates=candidates, evidence={"warnings": warnings})
@@ -380,13 +301,22 @@ class CategoryClassifier:
             f"Гибридный поиск: {len(candidates)} кандидатов",
             {"paths": [c["path_names"] for c in candidates], "warnings": warnings},
         )
-        if warnings or not candidates:
+        if not candidates and not ksr and not roots:
             result.reason = "Индекс недоступен или отстаёт" if warnings else result.reason
             result.unresolved = bool(warnings)
             return result
         try:
             result.provenance = self.inference.answer(
-                2, {"answer_1_json": answer, "category_candidates_json": candidates}
+                2,
+                {
+                    "answer_1_json": {
+                        **answer,
+                        "ksr_candidates": ksr or {},
+                        "source_product_name": (fields or {}).get("name"),
+                        "existing_roots": roots,
+                    },
+                    "category_candidates_json": candidates,
+                },
             )
         except (InvalidModelOutput, DependencyUnavailable) as error:
             result.unresolved = True
@@ -395,6 +325,18 @@ class CategoryClassifier:
             result.evidence["inference_issues"] = getattr(error, "attempts", [])
             return result
         reply = result.provenance["answer_json"]
+        result.ksr = resolve_ksr(ksr or {}, reply, fields or {}, answer)
+        proposal = reply.get("category_proposal")
+        allowed = {str(row["category_id"]) for row in (*candidates, *roots)}
+        if (
+            proposal
+            and (
+                proposal["parent_id"] in allowed
+                or (proposal["parent_id"] is None and reply["status"] == "no_suitable_category")
+            )
+            and reply["status"] != "needs_review"
+        ):
+            result.proposal = proposal
         result.evidence.update(
             answer_2=reply, inference_issues=result.provenance.get("attempts", [])
         )

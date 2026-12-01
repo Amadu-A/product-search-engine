@@ -4,7 +4,14 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from app.domain.catalog import CatalogError, ConflictError, fingerprint, json_value
+from app.domain.catalog import (
+    CatalogError,
+    ConflictError,
+    fingerprint,
+    json_value,
+    normalize_text,
+    normalized_key,
+)
 
 
 class TaxonomyReview:
@@ -55,9 +62,9 @@ class TaxonomyReview:
             if len(children) != 1:
                 raise CatalogError("Ожидался единственный активный ребёнок")
             target_id = str(children[0]["id"])
-        elif action not in {"keep", "merge", "deactivate"}:
+        elif action not in {"keep", "merge", "deactivate", "rename", "move"}:
             raise CatalogError("Неизвестный action changeset")
-        if action not in {"keep", "deactivate"} and not target_id:
+        if action not in {"keep", "deactivate", "rename", "move"} and not target_id:
             raise CatalogError("Не задана сохраняемая категория")
         if target_id:
             target = by_id.get(target_id)
@@ -66,13 +73,31 @@ class TaxonomyReview:
                 or target_id == old_id
                 or not target["is_active"]
                 or not target["ancestors_active"]
-                or not target["is_assignable"]
+                or (action != "move" and not target["is_assignable"])
                 or target["review_status"] == "deprecated"
             ):
                 raise CatalogError("Целевая категория недоступна")
             if action != "remove_parent_reparent" and old_id in target["path_ids"]:
                 raise CatalogError("Перемещение создало бы цикл")
         children = [r for r in rows if r["parent_id"] == old["id"] and r["is_active"]]
+        new_name = normalize_text(
+            values.get("new_name") or values.get("preview", {}).get("new_name")
+        )
+        if action == "rename":
+            if not new_name or len(new_name) > 150:
+                raise CatalogError("Укажите новое название категории")
+            if target_id:
+                raise CatalogError("Для переноса используйте отдельное действие")
+            self.check_siblings(rows, old["parent_id"], [new_name], old["id"])
+        if action == "move":
+            parent = UUID(target_id) if target_id else None
+            self.check_siblings(rows, parent, [old["name"]], old["id"])
+            self.check_depth(rows, old, by_id[target_id]["depth"] + 2 if target_id else 1)
+        if action == "merge":
+            target = by_id[target_id]
+            self.check_siblings(rows, target["id"], [r["name"] for r in children])
+            for child in children:
+                self.check_depth(rows, child, target["depth"] + 2)
         if action == "deactivate" and children:
             raise CatalogError("Сначала разберите дочерние ветви отдельным changeset")
         with self.store.transaction() as unit:
@@ -102,6 +127,7 @@ class TaxonomyReview:
                 "category_id": old_id,
                 "target_category_id": target_id,
                 "old_path": old["path_names"],
+                **({"new_name": new_name} if action == "rename" else {}),
                 "references": refs,
                 "active_products": active_products,
                 "tree_sha256": fingerprint(signature),
@@ -110,6 +136,26 @@ class TaxonomyReview:
                 "index_status": "sync_pending_after_apply",
             }
         )
+
+    @staticmethod
+    def check_siblings(rows, parent, names, excluded=None) -> None:
+        """Защищает от повторного имени в целевой ветке."""
+        siblings = {
+            normalized_key(r["name"])
+            for r in rows
+            if r["parent_id"] == parent and r["id"] != excluded and r["is_active"]
+        }
+        if any(normalized_key(name) in siblings for name in names):
+            raise CatalogError("У родителя уже есть категория с таким названием")
+
+    @staticmethod
+    def check_depth(rows, old, level) -> None:
+        """Сохраняет старые глубокие ветки и запрещает углублять их далее."""
+        delta = level - old["depth"] - 1
+        if delta > 0 and any(
+            str(old["id"]) in row["path_ids"] and row["depth"] + 1 + delta > 4 for row in rows
+        ):
+            raise CatalogError("Перенос создаёт уровень глубже четвёртого")
 
     def propose(self, values: dict, actor: str, key: str) -> dict:
         """Сохраняет review plan; предложение не меняет дерево."""

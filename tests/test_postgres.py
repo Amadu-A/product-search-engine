@@ -38,7 +38,7 @@ def test_migration_matches_models(db_engine):
     """Живая Alembic schema точно соответствует ORM metadata и readiness-контракту."""
     assert check_database(db_engine) == {
         "status": "ready",
-        "revision": "0006_identity_physical_merge",
+        "revision": "0007_ksr_catalog",
         "categories": 0,
     }
     with db_engine.connect() as conn:

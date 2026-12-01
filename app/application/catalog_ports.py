@@ -26,6 +26,10 @@ class CatalogStore(Protocol):
         """Читает актуальное дерево из SQL."""
         ...
 
+    def category_roots(self) -> list[dict]:
+        """Возвращает активные главные разделы для сравнения новой предметной области."""
+        ...
+
     def index_snapshot(self) -> tuple[int, list[dict]]:
         """Читает revision и дерево в одном согласованном снимке."""
         ...

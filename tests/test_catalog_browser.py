@@ -21,6 +21,7 @@ from app.settings import Settings
 from tests.catalog_fixture import restore_categories
 from tests.test_catalog_pipeline import catalog as catalog
 from tests.test_catalog_pipeline import input_file, run_import
+from tests.test_ksr import workbook
 
 pytestmark = [pytest.mark.integration, pytest.mark.e2e]
 
@@ -44,6 +45,49 @@ def browser_workspace(catalog):
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+def test_ksr_button_shows_preview_and_resumes_from_browser(browser_workspace, tmp_path):
+    """Проверяет подтверждение объёма, остановку и продолжение отдельной операции КСР."""
+    service, address = browser_workspace
+    category = service.create_category(
+        {"name": "Лоток кабельный", "reason": "Фикстура"}, "test", "tray"
+    )
+    service.index.sync()
+    file = input_file(tmp_path, [{"name": "Лоток кабельный", "unit": "м", "price": 200}])
+    job = run_import(service, file)
+    assert service.report(job)["items"][0]["category_id"] == category["id"]
+    path = tmp_path / "ksr.xlsx"
+    path.write_bytes(workbook())
+    metadata = service.ksr.import_file(path, True)
+    index = service.ksr.publish(metadata["sha256"])
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(args=["--no-sandbox"])
+            page = browser.new_page(viewport={"width": 1500, "height": 1000})
+            page.goto(address + "/admin/import?job=" + job)
+            start = page.get_by_role("button", name="Определить коды КСР")
+            expect(start).to_be_enabled()
+            with page.expect_event("dialog") as preview:
+                page.once("dialog", lambda dialog: dialog.accept())
+                start.click()
+            assert "1 товаров" in preview.value.message
+            expect(page.locator("#job-status")).to_have_text("В очереди")
+            page.get_by_role("button", name="Остановить").click()
+            expect(page.locator("#job-status")).to_have_text("Остановлено")
+            page.reload()
+            page.get_by_role("button", name="Продолжить").click()
+            expect(page.locator("#job-status")).to_have_text("В очереди")
+            assert service.store.claim_job(job) == job
+            service.process(job)
+            expect(page.locator("#progress-label")).to_have_text(
+                "Определение КСР · Обработано 1 / 1"
+            )
+            expect(page.locator("#job-status")).to_have_text("Завершено")
+            assert service.report(job)["items"][0]["category_id"] == category["id"]
+            browser.close()
+    finally:
+        service.index.request("DELETE", "/collections/" + index["collection"])
 
 
 def test_public_catalog_filters_pagination_and_price_card(browser_workspace, tmp_path):
@@ -213,6 +257,8 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
         expect(page.locator("#suggestions")).not_to_be_visible()
 
         retry = True
+        page.locator("#reclassify-scope").select_option("review")
+        page.once("dialog", lambda dialog: dialog.accept())
         page.get_by_role("button", name="Распределить оставшиеся").click()
         expect(page.locator("#notice")).to_contain_text("Поставлено на повторную классификацию: 1")
         assert service.store.claim_job(job) == job
@@ -239,7 +285,7 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
 
         page.get_by_role("button", name="Категории", exact=True).first.click()
         page.locator("#manage-category-search").fill("Контрольная категория")
-        page.locator("#all-categories button").click()
+        page.locator("#all-categories").get_by_role("button", name="Удалить категорию").click()
         page.locator("#archive-category-preview").click()
         expect(page.locator("#archive-category-impact")).to_contain_text("есть активные товары")
         expect(page.locator("#archive-category-confirm")).not_to_be_visible()
@@ -263,7 +309,7 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
             )
 
         page.get_by_role("button", name="Категории", exact=True).first.click()
-        page.locator("#all-categories button").click()
+        page.locator("#all-categories").get_by_role("button", name="Удалить категорию").click()
         page.locator("#archive-category-preview").click()
         expect(page.locator("#archive-category-impact")).to_contain_text(
             "Исторические связи сохранятся"

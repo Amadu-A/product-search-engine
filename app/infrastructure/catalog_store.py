@@ -4,12 +4,20 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from threading import Lock
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import distinct_on, insert
 
-from app.domain.catalog import CatalogError, ConflictError, fingerprint, json_value
+from app.domain.catalog import (
+    CatalogError,
+    ConflictError,
+    DependencyUnavailable,
+    fingerprint,
+    json_value,
+)
 from app.domain.product_identity import (
     IDENTITY_LIMIT,
     accumulate_profile,
@@ -24,6 +32,16 @@ from app.domain.product_identity import (
     text_key,
 )
 
+TECHNICAL_ISSUES = frozenset(
+    {
+        "classification_technical",
+        "invalid_output",
+        "inference_unavailable",
+        "processing_error",
+        "taxonomy_changed",
+    }
+)
+
 
 class CatalogStore:
     """Предоставляет небольшой UoW; SQL и блокировки остаются в infrastructure."""
@@ -34,6 +52,8 @@ class CatalogStore:
         self.metadata = sa.MetaData()
         self.metadata.reflect(engine)
         self.tables = self.metadata.tables
+        self._snapshot_lock = Lock()
+        self._index_snapshot: tuple[int, list[dict]] | None = None
 
     @contextmanager
     def transaction(self) -> Iterator["CatalogSession"]:
@@ -55,6 +75,15 @@ class CatalogStore:
         with self.transaction() as unit:
             return self._category_rows(unit)
 
+    def category_roots(self) -> list[dict]:
+        """Читает главные разделы для защиты от создания параллельной ветки."""
+        with self.readonly() as unit:
+            return [
+                {"category_id": str(row["id"]), "name": row["name"]}
+                for row in unit.all("categories", parent_id=None, is_active=True)
+                if row["review_status"] != "deprecated"
+            ]
+
     def index_snapshot(self) -> tuple[int, list[dict]]:
         """Согласованно читает SQL-дерево и outbox revision до сетевых вызовов."""
         with self.engine.connect().execution_options(
@@ -62,20 +91,33 @@ class CatalogStore:
         ) as connection:
             with connection.begin():
                 unit = CatalogSession(connection, self.tables)
-                return unit.taxonomy_revision(), self._category_rows(unit)
+                revision = unit.taxonomy_revision()
+                with self._snapshot_lock:
+                    cached = self._index_snapshot
+                    if cached is not None and cached[0] == revision:
+                        return cached
+                    snapshot = revision, self._category_rows(unit, include_counts=False)
+                    if cached is None or revision >= cached[0]:
+                        self._index_snapshot = snapshot
+                    return snapshot
 
-    def _category_rows(self, unit) -> list[dict]:
+    def _category_rows(self, unit, *, include_counts=True) -> list[dict]:
         """Строит одинаковую SQL-проекцию для API и согласованного index snapshot."""
         rows = unit.all("categories")
-        aliases = unit.all("category_aliases", status="approved")
-        products = unit.table("products")
-        counts = dict(
-            unit.connection.execute(
-                sa.select(products.c.category_id, sa.func.count())
-                .where(products.c.status != "retired")
-                .group_by(products.c.category_id)
-            ).all()
-        )
+        aliases = {}
+        for alias in unit.all("category_aliases", status="approved"):
+            aliases.setdefault(alias["category_id"], []).append(alias["alias"])
+        counts, origins = {}, {}
+        if include_counts:
+            products = unit.table("products")
+            counts = dict(
+                unit.connection.execute(
+                    sa.select(products.c.category_id, sa.func.count())
+                    .where(products.c.status != "retired")
+                    .group_by(products.c.category_id)
+                ).all()
+            )
+            origins = {r["category_id"]: r for r in unit.all("category_origins")}
         by_id = {str(row["id"]): row for row in rows}
         for row in rows:
             row["product_count"] = counts.get(row["id"], 0)
@@ -91,7 +133,16 @@ class CatalogStore:
             row["path_ids"] = [str(p["id"]) for p in path]
             row["path_names"] = [p["name"] for p in path]
             row["depth"] = len(path) - 1
-            row["aliases"] = sorted(a["alias"] for a in aliases if a["category_id"] == row["id"])
+            row["aliases"] = sorted(aliases.get(row["id"], ()))
+            if include_counts:
+                origin = origins.get(row["id"], {})
+                row.update(
+                    category_origin=origin.get("origin")
+                    or ("manual" if row["source"] == "custom" else row["source"]),
+                    origin_created_at=origin.get("created_at") or row["created_at"],
+                    origin_reason=origin.get("reason"),
+                    ksr_code=origin.get("ksr_code"),
+                )
             row["ancestors_active"] = all(p["is_active"] for p in path)
             row["ancestor_exclusions"] = [
                 p["semantic_exclusions"]
@@ -134,6 +185,32 @@ class CatalogStore:
         params = {f"word_{i}": "%" + word.replace("_", r"\_") + "%" for i, word in enumerate(words)}
         with self.engine.connect() as connection:
             return [str(row[0]) for row in connection.execute(query, {**params, "limit": limit})]
+
+    @contextmanager
+    def inference_slot(self, limit: int, timeout: float):
+        """Ограничивает VLM между процессами проекта без открытой транзакции во время HTTP."""
+        get_slot = sa.text("""
+            SELECT n FROM generate_series(1, :limit) AS n
+            WHERE pg_try_advisory_lock(hashtextextended('product-search-vlm:' || n, 0)) LIMIT 1
+        """)
+        release = sa.text("""
+            SELECT pg_advisory_unlock(hashtextextended('product-search-vlm:' || :slot, 0))
+        """)
+        deadline = monotonic() + timeout
+        while True:
+            with self.engine.connect() as connection:
+                slot = connection.scalar(get_slot, {"limit": limit})
+                connection.commit()
+                if slot is not None:
+                    try:
+                        yield
+                    finally:
+                        connection.execute(release, {"slot": slot})
+                        connection.commit()
+                    return
+            if monotonic() >= deadline:
+                raise DependencyUnavailable("Истекло ожидание свободного слота shared VLM")
+            sleep(0.1)
 
     @contextmanager
     def record_lock(self, record_id):
@@ -383,7 +460,22 @@ class CatalogSession:
             )
         }
 
-    def reclassification_items(self, job_id, only_remaining: bool = False) -> list[dict]:
+    @staticmethod
+    def technical_errors(items):
+        """Использует один предикат для витрины, счётчика и повторной обработки."""
+        return (items.c.status == "error") | (
+            items.c.status.in_(["needs_review", "taxonomy_gap"])
+            & items.c.issue_codes.has_any(
+                sa.cast(
+                    sorted(TECHNICAL_ISSUES),
+                    sa.ARRAY(sa.Text),
+                )
+            )
+        )
+
+    def reclassification_items(
+        self, job_id, only_remaining: bool = False, scope=None
+    ) -> list[dict]:
         """Выбирает незакрытые решения и старые назначения без Product."""
         items, decisions = (self.table(n) for n in ("ingest_job_items", "classification_decisions"))
         related = decisions.c.normalized_record_id == items.c.normalized_record_id
@@ -391,7 +483,22 @@ class CatalogSession:
             related, decisions.c.method == "manual", decisions.c.status == "approved"
         )
         proposed = sa.exists().where(related, decisions.c.status == "proposed")
-        if only_remaining:
+        if scope:
+            technical = self.technical_errors(items)
+            review = (items.c.status == "needs_review") & ~technical
+            gap = (items.c.status == "taxonomy_gap") & ~technical
+            eligible = (
+                ~manual
+                & {
+                    "review": review,
+                    "gap": gap,
+                    "technical": technical,
+                    "all": review | gap | technical,
+                }[scope]
+            )
+            if scope == "all":
+                eligible |= (items.c.status == "assigned") & items.c.product_id.is_(None)
+        elif only_remaining:
             eligible = ~manual & (items.c.status == "needs_review")
         else:
             eligible = sa.or_(
@@ -424,12 +531,92 @@ class CatalogSession:
             )
             .values(
                 status="pending",
-                issue_codes=sorted(set(item["issue_codes"]) | {"reclassify_requested"}),
+                issue_codes=sorted(
+                    (set(item["issue_codes"]) - TECHNICAL_ISSUES) | {"reclassify_requested"}
+                ),
                 processing_version=item["processing_version"] + 1,
                 updated_at=datetime.now(UTC),
             )
         )
         return result.rowcount == 1
+
+    def ksr_targets(self, job_id, version_id, apply=False) -> int:
+        """Выбирает каждый активный распределённый Product единожды, сохраняя checkpoint."""
+        items, products, matches, targets = (
+            self.table(n)
+            for n in (
+                "ingest_job_items",
+                "products",
+                "product_resource_matches",
+                "ingest_ksr_items",
+            )
+        )
+        eligible = sa.select(products.c.id).where(
+            products.c.category_id.is_not(None),
+            products.c.status != "retired",
+            sa.exists().where(
+                items.c.job_id == job_id,
+                items.c.product_id == products.c.id,
+                items.c.status == "assigned",
+            ),
+            ~sa.exists().where(
+                matches.c.product_id == products.c.id,
+                matches.c.version_id == version_id,
+                matches.c.directory_type == "ksr",
+            ),
+        )
+        if not apply:
+            return self.connection.scalar(
+                sa.select(sa.func.count()).select_from(eligible.subquery())
+            )
+        self.connection.execute(targets.delete().where(targets.c.job_id == job_id))
+        selected = eligible.subquery()
+        inserted = (
+            targets.insert()
+            .from_select(
+                ["id", "job_id", "product_id", "version_id"],
+                sa.select(
+                    sa.func.gen_random_uuid(),
+                    sa.literal(job_id),
+                    selected.c.id,
+                    sa.literal(version_id),
+                ),
+            )
+            .returning(targets.c.id)
+            .cte()
+        )
+        return self.connection.scalar(sa.select(sa.func.count()).select_from(inserted))
+
+    def operation_progress(self, job: dict) -> dict:
+        """Возвращает отдельный прогресс операции, сохраняя счётчики исходного задания."""
+        if job["operation"] == "import":
+            return {
+                "operation_total": job["total_count"],
+                "operation_processed": job["processed_count"],
+            }
+        if job["operation"] == "ksr":
+            table = self.table("ingest_ksr_items")
+            pending, errors = self.connection.execute(
+                sa.select(
+                    sa.func.count().filter(table.c.status == "pending"),
+                    sa.func.count().filter(table.c.status == "error"),
+                ).where(table.c.job_id == job["id"])
+            ).one()
+        else:
+            table = self.table("ingest_job_items")
+            pending = self.connection.scalar(
+                sa.select(sa.func.count()).where(
+                    table.c.job_id == job["id"],
+                    table.c.issue_codes.contains(["reclassify_requested"]),
+                )
+            )
+            errors = 0
+        total = job["operation_total"] or 0
+        return {
+            "operation_total": total,
+            "operation_processed": total - pending,
+            "operation_errors": errors,
+        }
 
     def manual_category_exists(self, items):
         """Определяет ручное назначение по действующему решению и той же категории."""
@@ -447,6 +634,7 @@ class CatalogSession:
         manual = self.manual_category_exists(items)
         assigned = items.c.status == "assigned"
         archived = items.c.issue_codes.contains(["archived_not_product"])
+        technical = self.technical_errors(items)
         query = (
             sa.select(
                 sa.func.count().filter(assigned & ~manual).label("auto_assigned_count"),
@@ -461,24 +649,13 @@ class CatalogSession:
                 .filter((items.c.status == "not_product") & ~archived)
                 .label("not_product_count"),
                 sa.func.count().filter(archived).label("archived_not_product_count"),
+                sa.func.count().filter(technical).label("technical_error_count"),
                 sa.func.count()
-                .filter(
-                    sa.or_(
-                        items.c.status.in_(["error", "invalid_record"]),
-                        (items.c.status == "needs_review")
-                        & sa.or_(
-                            *[
-                                items.c.issue_codes.contains([code])
-                                for code in (
-                                    "classification_technical",
-                                    "invalid_output",
-                                    "inference_unavailable",
-                                )
-                            ]
-                        ),
-                    )
-                )
-                .label("technical_error_count"),
+                .filter((items.c.status == "needs_review") & ~technical)
+                .label("triage_review_count"),
+                sa.func.count()
+                .filter((items.c.status == "taxonomy_gap") & ~technical)
+                .label("triage_gap_count"),
             )
             .select_from(items.outerjoin(products, items.c.product_id == products.c.id))
             .where(items.c.job_id == UUID(str(job_id)))
@@ -533,8 +710,12 @@ class CatalogSession:
             condition.append(
                 items.c.status.in_(["needs_review", "taxonomy_gap", "invalid_record", "error"])
                 if status == "unresolved"
+                else self.technical_errors(items)
+                if status == "error"
                 else items.c.status == status
             )
+            if status in {"needs_review", "taxonomy_gap"}:
+                condition.append(~self.technical_errors(items))
         if query:
             condition.append(norm.c.normalized_name.icontains(query, autoescape=True))
         source = items.outerjoin(norm, norm.c.id == items.c.normalized_record_id).outerjoin(
@@ -618,6 +799,41 @@ class CatalogSession:
             ]
             if key := normalized_key(query):
                 search.append(table.c.normalized_mpn.contains(key, autoescape=True))
+            links, res, versions = (
+                self.table(n)
+                for n in (
+                    "product_resource_matches",
+                    "ksr_resources",
+                    "ksr_versions",
+                )
+            )
+            search.append(
+                sa.exists(
+                    sa.select(links.c.id)
+                    .select_from(
+                        links.join(
+                            versions,
+                            versions.c.id == links.c.version_id,
+                        ).outerjoin(
+                            res,
+                            sa.and_(
+                                res.c.code == links.c.resource_code,
+                                res.c.version_id == links.c.version_id,
+                            ),
+                        )
+                    )
+                    .where(
+                        versions.c.active,
+                        links.c.product_id == table.c.id,
+                        links.c.status == "matched",
+                        sa.or_(
+                            links.c.group_code == query,
+                            links.c.resource_code == query,
+                            res.c.short_code == query,
+                        ),
+                    )
+                )
+            )
             conditions.append(sa.or_(*search))
         if uncategorized:
             conditions.append(table.c.category_id.is_(None))
@@ -772,11 +988,25 @@ class CatalogSession:
             .distinct()
             .order_by(sources.c.name, raw.c.origin_url)
         )
+        result = dict(row)
+        self.catalog_offer_summary([result])
         return {
-            **row,
+            **result,
+            "resource_matches": self.product_resources(product_id),
             "category_path": path,
             "source_links": [dict(link) for link in self.connection.execute(links).mappings()],
         }
+
+    def product_resources(self, product_id):
+        """Возвращает ресурсные соответствия опубликованной версии для карточки."""
+        text = sa.text("""SELECT m.directory_type,m.status,m.origin,m.reason,m.group_code,
+          n.name AS group_name,r.short_code,r.name AS resource_name,
+          CASE WHEN r.code<>r.short_code THEN r.code END AS full_code,v.sha256,v.exported_at
+          FROM product_resource_matches m JOIN ksr_versions v ON v.id=m.version_id AND v.active
+          LEFT JOIN ksr_nodes n ON n.version_id=m.version_id AND n.code=m.group_code
+          LEFT JOIN ksr_resources r ON r.version_id=m.version_id AND r.code=m.resource_code
+          WHERE m.product_id=:id ORDER BY m.directory_type""")
+        return [dict(row) for row in self.connection.execute(text, {"id": product_id}).mappings()]
 
     def product_offers(
         self, product_id: UUID, offset: int, limit: int, history_offset: int, history_limit: int
@@ -1022,7 +1252,7 @@ class CatalogSession:
         """Закрывает гонку SQL-проверки и назначения короткой SHARE-блокировкой дерева."""
         self.connection.execute(sa.text("LOCK TABLE categories IN SHARE MODE"))
 
-    def assignable_path(self, category_id) -> dict | None:
+    def assignable_path(self, category_id, *, allow_parent=False) -> dict | None:
         """Читает действительный путь назначения внутри транзакции решения."""
         table = self.table("categories")
         path, visited = [], set()
@@ -1040,7 +1270,7 @@ class CatalogSession:
                 return None
             path.append(dict(row))
             category_id = row["parent_id"]
-        if not path or not path[0]["is_assignable"]:
+        if not path or (not allow_parent and not path[0]["is_assignable"]):
             return None
         return {
             **path[0],
@@ -1052,6 +1282,101 @@ class CatalogSession:
                 if row["review_status"] == "approved" and row["semantic_exclusions"]
             ],
         }
+
+    def automatic_category(self, proposal, fields, answer, selected, revision, daily_limit):
+        """Добавляет устойчивую подкатегорию под блокировкой дерева или находит её дубль."""
+        from app.domain.catalog import approved_category_exclusion, normalize_text, normalized_key
+        from app.domain.product_identity import identity_profile, literal
+
+        name = normalize_text(proposal["name"])
+        if (
+            not name
+            or len(name) > 100
+            or name.startswith("-")
+            or not any(c.isalpha() for c in name)
+        ):
+            return None, "Недопустимое название категории"
+        claims = identity_profile(fields, answer)["claims"]
+        if any(
+            literal(row["value"], name)
+            for field, row in claims.items()
+            if field in {"brand", "manufacturer", "mpn", "model"}
+        ):
+            return None, "Название категории содержит идентификатор изделия"
+        if any(c.isdigit() for c in name) or normalized_key(name) == normalized_key(fields["name"]):
+            return None, "Название описывает отдельное изделие"
+        parent_id = UUID(proposal["parent_id"]) if proposal["parent_id"] else None
+        if parent_id is None and not (selected and selected.get("group_code")):
+            if not answer.get("purpose"):
+                return None, "Для новой предметной области недостаточно сведений о назначении"
+        if parent_id:
+            parent = self.assignable_path(parent_id, allow_parent=True)
+            if not parent or len(parent["path_ids"]) >= 4:
+                return None, "Превышена допустимая глубина или ветка недоступна"
+            if approved_category_exclusion(
+                fields["name"],
+                {
+                    "exclusions": parent["semantic_exclusions"],
+                    "ancestor_exclusions": parent["ancestor_exclusions"],
+                },
+            ):
+                return None, "Утверждённое исключение родительской ветки"
+        categories, aliases, origins = (
+            self.table(n) for n in ("categories", "category_aliases", "category_origins")
+        )
+        siblings = self.all("categories", parent_id=parent_id)
+        key = normalized_key(name)
+        for sibling in siblings:
+            if normalized_key(sibling["name"]) == key:
+                return self.assignable_path(sibling["id"]), "Подходящая категория уже существует"
+        alias = self.connection.scalar(
+            sa.select(aliases.c.category_id)
+            .where(
+                aliases.c.status == "approved",
+                aliases.c.normalized_alias == key,
+            )
+            .limit(1)
+        )
+        if alias:
+            return self.assignable_path(alias), "Найден утверждённый синоним категории"
+        origin_filter = categories.c.parent_id.is_not_distinct_from(parent_id)
+        created = self.connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(origins.join(categories, origins.c.category_id == categories.c.id))
+            .where(
+                origin_filter,
+                origins.c.created_at >= datetime.now(UTC) - timedelta(days=1),
+                origins.c.origin.in_(["ksr", "automatic"]),
+            )
+        )
+        if created >= daily_limit:
+            return None, "Достигнут суточный лимит автоматического расширения ветки"
+        category_id = uuid4()
+        row = self.add(
+            "categories",
+            id=category_id,
+            parent_id=parent_id,
+            name=name,
+            slug="custom-" + category_id.hex,
+            sort_order=len(siblings),
+            source="custom",
+            is_assignable=True,
+            review_status="provisional",
+        )
+        version, code = (
+            (selected.get("version_id"), selected.get("group_code")) if selected else (None, None)
+        )
+        self.add(
+            "category_origins",
+            category_id=row["id"],
+            origin="ksr" if code else "automatic",
+            reason=proposal["reason"],
+            product_type=answer.get("product_type"),
+            model_revision=revision,
+            version_id=version if code else None,
+            ksr_code=code,
+        )
+        return self.assignable_path(category_id), "Создана новая категория"
 
     def has_manual_product_category(self, product: dict) -> bool:
         """Находит ручное назначение Product, в том числе из другой исходной строки."""
@@ -1162,7 +1487,7 @@ class CatalogSession:
             query = query.where(aliases.c.normalized_alias.in_(terms))
         return {text_key(row.alias): row.canonical_name for row in self.connection.execute(query)}
 
-    def reusable_product_classification(self, product_id) -> dict | None:
+    def reusable_product_classification(self, product_id, after=None) -> dict | None:
         """Читает стабильное решение без категории при неизменном дереве."""
         decisions = self.table("classification_decisions")
         query = (
@@ -1175,6 +1500,8 @@ class CatalogSession:
             .order_by(decisions.c.created_at.desc(), decisions.c.id)
             .limit(1)
         )
+        if after is not None:
+            query = query.where(decisions.c.created_at >= after)
         row = self.connection.execute(query).mappings().first()
         if (
             row
@@ -1670,6 +1997,80 @@ class CatalogSession:
                 evidence={**evidence, "merge_candidate_ids_before": [*history, candidates]},
             )
 
+    def merge_resource_matches(self, target, absorbed) -> int:
+        """Переносит нормативные сведения и архивирует противоречащие исходные решения."""
+        matches = self.table("product_resource_matches")
+        rows = (
+            self.connection.execute(
+                sa.select(matches).where(matches.c.product_id.in_(absorbed)).with_for_update()
+            )
+            .mappings()
+            .all()
+        )
+        for row in rows:
+            existing = self.all(
+                "product_resource_matches",
+                product_id=target,
+                directory_type=row["directory_type"],
+                version_id=row["version_id"],
+            )
+            if not existing:
+                self.update("product_resource_matches", row["id"], product_id=target)
+                continue
+            winner = existing[0]
+            codes = ("group_code", "resource_code")
+            history = [
+                *winner["evidence"],
+                json_value({**row, "evidence": row["evidence"]}),
+            ]
+            values = {}
+            if row["origin"] == "manual" and winner["origin"] != "manual":
+                values = {k: row[k] for k in (*codes, "origin", "status", "reason")}
+            elif winner["origin"] == row["origin"] and all(
+                r["status"] != "conflict" for r in (row, winner)
+            ):
+                if winner["status"] == "not_found" and row["status"] == "matched":
+                    values = {k: row[k] for k in (*codes, "status", "reason")}
+                if all(r["status"] == "matched" for r in (row, winner)) and any(
+                    row[k] and winner[k] and row[k] != winner[k] for k in codes
+                ):
+                    history.append(json_value({**winner, "evidence": []}))
+                    values = dict(
+                        group_code=None,
+                        resource_code=None,
+                        status="conflict",
+                        reason="До объединения были указаны разные коды КСР",
+                    )
+                elif row["group_code"] == winner["group_code"] and not winner["resource_code"]:
+                    values["resource_code"] = row["resource_code"]
+            self.update("product_resource_matches", winner["id"], evidence=history, **values)
+            self.connection.execute(matches.delete().where(matches.c.id == row["id"]))
+        targets = self.table("ingest_ksr_items")
+        for row in (
+            self.connection.execute(
+                sa.select(targets).where(targets.c.product_id.in_(absorbed)).with_for_update()
+            )
+            .mappings()
+            .all()
+        ):
+            same_job = self.all("ingest_ksr_items", job_id=row["job_id"], product_id=target)
+            if not same_job:
+                self.update("ingest_ksr_items", row["id"], product_id=target)
+                continue
+            if row["status"] == "done":
+                self.update("ingest_ksr_items", same_job[0]["id"], status="done", error=None)
+            self.connection.execute(targets.delete().where(targets.c.id == row["id"]))
+            jobs = self.table("ingest_jobs")
+            self.connection.execute(
+                jobs.update()
+                .where(
+                    jobs.c.id == row["job_id"],
+                    jobs.c.operation == "ksr",
+                )
+                .values(operation_total=jobs.c.operation_total - 1)
+            )
+        return len(rows)
+
     def merge_products(self, group: dict) -> dict[str, int]:
         """Переносит связанные записи, сохраняет старые UUID как aliases и аудирует перенос."""
         target = UUID(group["survivor"])
@@ -1695,6 +2096,7 @@ class CatalogSession:
             moved[table] = self.connection.execute(
                 ref.update().where(ref.c.product_id.in_(absorbed)).values(**values)
             ).rowcount
+        moved["product_resource_matches"] = self.merge_resource_matches(target, absorbed)
         if category:
             items = self.table("ingest_job_items")
             self.connection.execute(
@@ -1844,6 +2246,12 @@ class CatalogSession:
         old_id, target_id = change["category_id"], change["target_category_id"]
         action = change["action"]
         if action == "keep":
+            return
+        if action == "rename":
+            self.update("categories", old_id, name=change["preview"]["new_name"])
+            return
+        if action == "move":
+            self.update("categories", old_id, parent_id=target_id)
             return
         old = self.get("categories", old_id)
         if target_id:

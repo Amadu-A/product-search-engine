@@ -93,8 +93,9 @@ function renderTree() {
 }
 function renderAllCategories() {
   const query = $('#manage-category-search').value.trim().toLocaleLowerCase('ru');
+  const automatic = $('#manage-category-auto').checked;
   const rows = state.categories
-    .filter(c => c.is_active && c.path_names.join(' → ').toLocaleLowerCase('ru').includes(query))
+    .filter(c => c.is_active && (!automatic || ['automatic','ksr'].includes(c.category_origin)) && c.path_names.join(' → ').toLocaleLowerCase('ru').includes(query))
     .sort((a,b) => a.path_names.join(' / ').localeCompare(b.path_names.join(' / '), 'ru'));
   $('#category-list-count').textContent = rows.length > 100
     ? `Показано 100 из ${rows.length}. Уточните поиск.` : `Найдено категорий: ${rows.length}`;
@@ -103,7 +104,21 @@ function renderAllCategories() {
     const remove = element('button', 'Удалить категорию');
     remove.type = 'button';
     remove.addEventListener('click', () => openCategoryArchive(category));
-    row.append(element('span', category.path_names.join(' → ')), remove);
+    const description = element('span', category.path_names.join(' → '));
+    const origin = {ksr:'Автоматически по КСР',automatic:'Автоматически',manual:'Вручную',petrovich:'Петрович'};
+    description.append(element('small', [
+      `${category.product_count} товаров`, origin[category.category_origin], category.ksr_code && `КСР ${category.ksr_code}`,
+      category.origin_created_at && new Date(category.origin_created_at).toLocaleDateString('ru-RU'), category.origin_reason,
+    ].filter(Boolean).join(' · '), 'muted'));
+    const actions = element('div', null, 'toolbar');
+    for (const [action, label] of Object.entries({rename:'Переименовать',move:'Перенести',merge:'Объединить'})) {
+      const button = element('button', label);
+      button.type = 'button';
+      button.addEventListener('click', () => openCategoryArchive(category, action));
+      actions.append(button);
+    }
+    actions.append(remove);
+    row.append(description, actions);
     return row;
   }));
 }
@@ -182,8 +197,12 @@ async function refresh() {
   const targetJob = state.job;
   const job = await api(`/import-jobs/${targetJob}`);
   if (targetJob !== state.job) return;
-  $('#progress').value = job.total_count ? job.processed_count / job.total_count * 100 : 0;
-  $('#progress-label').textContent = `Обработано ${job.processed_count} / ${job.total_count}`;
+  const total = job.operation_total ?? job.total_count;
+  const processed = job.operation_processed ?? job.processed_count;
+  const operation = {import:'Импорт',reclassify:'Повторная классификация',ksr:'Определение КСР'};
+  $('#progress').value = total ? processed / total * 100 : 0;
+  const prefix = job.operation && job.operation !== 'import' ? operation[job.operation] + ' · ' : '';
+  $('#progress-label').textContent = `${prefix}Обработано ${processed} / ${total}${job.operation_errors ? ` · Ошибок: ${job.operation_errors}` : ''}`;
   $('#job-status').textContent = labels[job.status] || job.status;
   $('#assigned-count').textContent = job.assigned_count;
   $('#products-created-count').textContent = job.products_created_count;
@@ -194,14 +213,17 @@ async function refresh() {
   $('#manual-assigned-count').textContent = job.manual_assigned_count;
   $('#not-product-count').textContent = job.not_product_count;
   state.notProductCount = job.not_product_count;
+  const canUseNewPipeline = job.mode !== 'live' || job.ksr_ready;
   $('#archive-not-products').hidden = !completed.has(job.status) || !job.not_product_count;
   $('#archive-not-products').textContent = `Удалить позиции «Не товар» (${job.not_product_count})`;
-  $('#reclassify-button').disabled = !completed.has(job.status) || !job.needs_review_count;
-  $('#review-count').textContent = job.needs_review_count;
-  $('#gap-count').textContent = job.taxonomy_gap_count;
+  $('#reclassify-button').disabled = !canUseNewPipeline || !completed.has(job.status) || !(job.needs_review_count || job.taxonomy_gap_count || job.technical_error_count || job.assigned_without_product_count);
+  $('#ksr-button').disabled = !completed.has(job.status) || !job.ksr_ready || !job.categorized_products_count;
+  $('#review-count').textContent = job.triage_review_count;
+  $('#gap-count').textContent = job.triage_gap_count;
   $('#error-count').textContent = job.technical_error_count;
   $('#cancel-button').disabled = terminal.has(job.status) || job.status === 'preview_ready';
-  $('#resume-button').disabled = !terminal.has(job.status);
+  $('#resume-button').disabled = !canUseNewPipeline || !['canceled','failed'].includes(job.status);
+  $('#ksr-operation-hint').hidden = canUseNewPipeline;
   $('#start-button').disabled = job.status !== 'preview_ready' || !state.preview?.can_start;
   for (const format of ['json','csv']) { const link = $(`#report-${format}`); link.hidden = !job.total_count; link.href = `/api/v1/import-jobs/${state.job}/report?format=${format}`; link.target = '_blank'; }
   await refreshItems();
@@ -263,8 +285,12 @@ function renderItemDetail() {
       .find(decision => decision.evidence?.answer_1)?.evidence.answer_1;
   $('#detail-summary').textContent = [answer?.product_type, answer?.purpose].filter(Boolean).join(' · ') ||
     (detail.item.status === 'pending' ? 'Ожидает обработки' : 'Тип изделия пока не определён');
+  const inputIssues = {invalid_record:'Некорректная исходная запись', invalid_output:'Некорректный ответ модели',
+    inference_unavailable:'Сервис распознавания временно недоступен', processing_error:'Ошибка обработки',
+    taxonomy_changed:'Категория изменилась во время обработки'};
+  const issue = detail.item.issue_codes.map(code => inputIssues[code]).find(Boolean);
   const reason = detail.product?.status === 'retired' ? 'Товар удалён из каталога.' :
-    detail.classification_reason || answer?.reason;
+    detail.classification_reason || issue || answer?.reason;
   $('#detail-reason').textContent = reason || '';
   $('#detail-reason').hidden = !reason;
   const suggestions = detail.suggested_categories || [];
@@ -435,11 +461,29 @@ listen('#reclassify-button','click',async event => {
   button.disabled = true;
   const jobId = state.job;
   try {
-    const result = await api(`/import-jobs/${jobId}/reclassify`, {method:'POST'});
+    const path = `/import-jobs/${jobId}/reclassify?scope=${$('#reclassify-scope').value}`;
+    const preview = await api(path);
+    if (!preview.eligible) return notice('Нет позиций для повторной классификации');
+    if (!window.confirm(`Распределить повторно ${preview.eligible} позиций?`)) return;
+    const result = await api(path, {method:'POST'});
     if (jobId !== state.job) return;
     if (result.queued) await selectJob(jobId);
     notice(result.queued ? `Поставлено на повторную классификацию: ${result.eligible}` :
       'Нет позиций для автоматической повторной классификации');
+  } finally {
+    await refresh();
+  }
+});
+listen('#ksr-button','click',async event => {
+  event.currentTarget.disabled = true;
+  const jobId = state.job;
+  const path = `/import-jobs/${jobId}/ksr-backfill`;
+  try {
+    const preview = await api(path);
+    if (!preview.eligible) return notice('Все распределённые товары проверены по текущей версии КСР');
+    if (!window.confirm(`Определить КСР для ${preview.eligible} товаров?`)) return;
+    const result = await api(path, {method:'POST'});
+    if (result.queued && jobId === state.job) await selectJob(jobId);
   } finally {
     await refresh();
   }
@@ -524,44 +568,57 @@ function resetCategoryArchivePlan() {
   $('#archive-category-confirm').hidden = true;
   $('#archive-category-preview').hidden = false;
 }
-function openCategoryArchive(category) {
-  archivedCategory = category;
+const categoryActions = {deactivate:'Удалить категорию',rename:'Переименовать категорию',
+  move:'Перенести категорию',merge:'Объединить категории'};
+function openCategoryArchive(category, action = 'deactivate') {
+  archivedCategory = {...category,action};
+  $('#archive-category-title').textContent = categoryActions[action];
+  $('#archive-category-confirm').textContent = categoryActions[action];
   $('#archive-category-path').textContent = category.path_names.join(' → ');
   const target = $('#archive-category-target');
-  target.replaceChildren(new Option('Без переноса', ''));
-  state.categories.filter(c => isAssignable(c) && !c.path_ids.includes(category.id))
+  $('#archive-category-target-label').hidden = action === 'rename';
+  $('#archive-category-target-label span').textContent = action === 'move' ? 'Новая родительская категория' : 'Перенести связанные записи';
+  $('#archive-category-name-label').hidden = action !== 'rename';
+  $('#archive-category-name').value = action === 'rename' ? category.name : '';
+  target.replaceChildren(new Option({move:'В корень каталога',merge:'Выберите категорию'}[action] || 'Без переноса', ''));
+  state.categories.filter(c => (action === 'move' ? c.is_active && c.ancestors_active : isAssignable(c)) && !c.path_ids.includes(category.id))
     .sort((a,b) => a.path_names.join(' / ').localeCompare(b.path_names.join(' / '), 'ru'))
     .forEach(c => target.add(new Option(c.path_names.join(' → '), c.id)));
   resetCategoryArchivePlan();
   $('#archive-category-dialog').showModal();
 }
 listen('#manage-category-search','input',renderAllCategories);
+listen('#manage-category-auto','change',renderAllCategories);
 listen('#archive-category-cancel','click',() => $('#archive-category-dialog').close());
 listen('#archive-category-target','change',resetCategoryArchivePlan);
+listen('#archive-category-name','input',resetCategoryArchivePlan);
 listen('#archive-category-preview','click',async event => {
   const button = event.currentTarget;
   const target = $('#archive-category-target');
   const category = archivedCategory;
   const targetId = target.value;
-  button.disabled = target.disabled = true;
+  const name = $('#archive-category-name');
+  const newName = name.value.trim();
+  button.disabled = target.disabled = name.disabled = true;
   try {
     const proposal = await api('/taxonomy/change-sets', {method:'POST',body:JSON.stringify({
-      action:'deactivate',category_id:category.id,target_category_id:targetId || null,
-      reason:'Удаление категории из каталога оператором'
+      action:category.action,category_id:category.id,target_category_id:targetId || null,
+      new_name:newName || null,reason:categoryActions[category.action]
     })});
     if (!$('#archive-category-dialog').open || archivedCategory !== category || target.value !== targetId) return;
     categoryArchivePlan = proposal;
     const plan = categoryArchivePlan.preview;
     const referenceCount = Object.values(plan.references).reduce((sum,count) => sum + count, 0);
-    const impact = target.value ? `Связи будут перенаправлены в «${target.selectedOptions[0].text}».` :
-      'Исторические связи сохранятся.';
+    const impact = category.action === 'rename' ? `Новое название «${newName}».` :
+      category.action === 'move' ? `Новый родитель «${target.selectedOptions[0].text}».` :
+      target.value ? `Связи будут перенаправлены в «${target.selectedOptions[0].text}».` : 'Исторические связи сохранятся.';
     $('#archive-category-impact').textContent = `Активных товаров: ${plan.active_products}. Связей: ${referenceCount}. ${impact}`;
     $('#archive-category-confirm').hidden = false;
     button.hidden = true;
   } catch (error) {
     if (archivedCategory === category) $('#archive-category-impact').textContent = error.message;
   } finally {
-    button.disabled = target.disabled = false;
+    button.disabled = target.disabled = name.disabled = false;
   }
 });
 listen('#archive-category-confirm','click',async event => {
@@ -574,7 +631,8 @@ listen('#archive-category-confirm','click',async event => {
     await categories();
     renderAllCategories();
     await refresh();
-    notice('Категория удалена из каталога. Индекс синхронизируется.');
+    notice(plan.action === 'deactivate' ? 'Категория удалена из каталога. Индекс синхронизируется.' :
+      'Изменение категории сохранено. Индекс синхронизируется.');
   } catch (error) {
     resetCategoryArchivePlan();
     $('#archive-category-impact').textContent = error.message;

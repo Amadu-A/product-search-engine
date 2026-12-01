@@ -156,6 +156,19 @@ function candidateName(name, status) {
 function showProduct(product) {
   $('#catalog-card-title').textContent = product.canonical_name;
   $('#catalog-category-path').textContent = product.category_path.join(' → ') || 'Без категории';
+  const ksr = (product.resource_matches || []).find(row => row.directory_type === 'ksr');
+  const matches = {matched: ksr?.short_code ? 'Ресурс определён' : 'Определена группа',
+    conflict: 'Требуется проверка', not_found: 'Соответствие не найдено'};
+  const ksrFacts = [['Статус', ksr ? matches[ksr.status] : 'Не проверялось']];
+  if (ksr) {
+    if (ksr.group_code) ksrFacts.push(['Группа КСР', `${ksr.group_code} · ${ksr.group_name}`]);
+    ksrFacts.push(['Код ресурса', ksr.short_code || 'Не определён']);
+    if (ksr.full_code) ksrFacts.push(['Полный код ресурса', ksr.full_code]);
+    if (ksr.resource_name) ksrFacts.push(['Наименование ресурса', ksr.resource_name]);
+    ksrFacts.push(['Выгрузка КСР', new Date(ksr.exported_at).toLocaleDateString('ru-RU', {timeZone:'Europe/Moscow'})]);
+  }
+  showFacts($('#catalog-ksr-facts'), ksrFacts);
+  $('#catalog-ksr').open = false;
   const identity = $('#catalog-identity');
   identity.replaceChildren();
   for (const [label, value] of [

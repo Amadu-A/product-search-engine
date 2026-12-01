@@ -42,6 +42,12 @@ def dispatch_catalog(args, settings) -> dict:
             "warnings": parsed.warnings,
         }
     service = build_catalog(settings)
+    if args.command == "ksr-import":
+        return service.ksr.import_file(args.input, args.apply)
+    if args.command == "ksr-index":
+        return service.ksr.publish(args.sha256)
+    if args.command == "ksr-backfill":
+        return service.ksr_backfill(args.job_id, args.apply)
     if args.command == "merge-products":
         facts = []
         if args.verified_facts:
@@ -104,7 +110,9 @@ def dispatch_catalog(args, settings) -> dict:
             result.pop("items")
         return result
     if args.command == "reclassify":
-        return service.reclassify(args.job_id, apply=args.apply, only_remaining=args.only_remaining)
+        return service.reclassify(
+            args.job_id, apply=args.apply, only_remaining=args.only_remaining, scope=args.scope
+        )
     if args.command == "review-item":
         return service.decide(
             args.item_id,

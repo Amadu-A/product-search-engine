@@ -84,6 +84,17 @@ def parser() -> argparse.ArgumentParser:
         "--only-remaining", action="store_true", help="Только позиции на автоматической проверке"
     )
     reclassify.add_argument("--apply", action="store_true")
+    reclassify.add_argument("--scope", choices=["review", "gap", "technical", "all"])
+    ksr_import = commands.add_parser("ksr-import", help="Проверка и импорт справочника КСР")
+    ksr_import.add_argument("--input", type=Path, required=True)
+    ksr_import.add_argument("--apply", action="store_true")
+    ksr_index = commands.add_parser("ksr-index", help="Индексация и публикация версии КСР")
+    ksr_index.add_argument("--sha256", required=True)
+    ksr_backfill = commands.add_parser(
+        "ksr-backfill", help="Определение КСР из существующих Product"
+    )
+    ksr_backfill.add_argument("--job-id", required=True)
+    ksr_backfill.add_argument("--apply", action="store_true")
     merge = commands.add_parser("merge-products", help="Объединение доказанных дублей")
     merge.add_argument("--verified-facts", type=Path, help="Отдельный JSON проверенных документов")
     merge.add_argument("--apply", action="store_true")
@@ -148,6 +159,9 @@ def dispatch(args: argparse.Namespace, settings: Settings) -> dict:
         "import-file",
         "import-report",
         "reclassify",
+        "ksr-import",
+        "ksr-index",
+        "ksr-backfill",
         "merge-products",
         "review-item",
         "create-category",
