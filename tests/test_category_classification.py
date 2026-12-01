@@ -9,7 +9,6 @@ import httpx
 import pytest
 
 from app.application.category_selection import (
-    CategorySelection,
     candidate_view,
     suggested_category_ids,
 )
@@ -28,14 +27,15 @@ def test_one_repair_preserves_invalid_json_and_finish_reason():
     """Обрыв диагностируется отдельно, второй запрос получает конкретное исправление."""
     client = SharedInference(Settings(inference_mode="live", shared_vlm_model_revision="test"))
     payloads = []
+    values = {"answer_1_json": {}, "category_candidates_json": []}
 
     def completion(request):
-        """Имитирует два финальных ответа OpenAI-совместимого API."""
+        """Имитирует обрыв первой генерации и компактное валидное решение."""
         payloads.append(json.loads(request.content))
         content, finish = (
-            ('{"action":', "length")
+            ('{"decision":', "length")
             if len(payloads) == 1
-            else ('{"action":"no_match","category_id":null,"reason":"Нет совпадения"}', "stop")
+            else (json.dumps(client.mock_answer(2, values)), "stop")
         )
         return httpx.Response(
             200, json={"choices": [{"message": {"content": content}, "finish_reason": finish}]}
@@ -43,47 +43,62 @@ def test_one_repair_preserves_invalid_json_and_finish_reason():
 
     client.client = httpx.Client(transport=httpx.MockTransport(completion))
     with client.budget() as usage:
-        result = client.answer(
-            3,
-            {
-                "normalized_record_json": {"name": "Медицинский лоток"},
-                "answer_1_json": {},
-                "current_category_json": None,
-                "child_categories_json": [],
-            },
-        )
+        result = client.answer(2, values)
     assert usage["vlm_requests"] == 2
-    assert result["attempts"] == [
-        {
-            "code": "truncated",
-            "step": 3,
-            "reason": "Генерация оборвалась по лимиту",
-            "raw_response_text": '{"action":',
-            "finish_reason": "length",
-        }
-    ]
+    assert result["attempts"][0]["code"] == "truncated"
+    assert result["attempts"][0]["raw_response_text"] == '{"decision":'
     assert "Генерация оборвалась по лимиту" in payloads[1]["messages"][0]["content"]
 
 
-@pytest.mark.parametrize(
-    "raw,code",
-    [
-        ("{", "json"),
-        ('{"action":"no_match"}', "schema"),
-        ('{"action":"select_child","category_id":"missing","reason":"test"}', "uuid"),
-        (
-            '{"action":"select_child","category_id":"bb683614-e371-4c1a-863e-7d54daf75a40","reason":"test"}',
-            "uuid",
-        ),
-    ],
-)
-def test_answer3_output_diagnostics(raw, code):
-    """Проверка JSON, структуры и принадлежности кандидату выполняется независимо."""
-    client = SharedInference(Settings(inference_mode="mock"))
-    with pytest.raises(InvalidModelOutput) as failure:
-        client.validate_answer(
-            3, {"current_category_json": None, "child_categories_json": []}, raw, "stop"
+@pytest.mark.parametrize("first_status", [429, 503])
+def test_transport_and_json_share_one_retry(first_status):
+    """После восстановления HTTP второй этап не получает ещё один скрытый ретрай."""
+    client = SharedInference(
+        Settings(inference_mode="live", shared_vlm_model_revision="test", inference_retries=3)
+    )
+    values = {
+        "evidence_bundle_json": {
+            "normalized_fields": {"name": "Труба тестовая"},
+            "evidence": [{"evidence_id": "raw_name", "text": "Труба тестовая"}],
+        }
+    }
+    responses = iter([first_status, 200, 200])
+
+    def completion(request):
+        """Первый ответ временно недоступен, третий содержит невалидный JSON."""
+        status = next(responses)
+        stage = json.loads(request.content)["response_format"]["json_schema"]["name"]
+        content = json.dumps(client.mock_answer(1, values)) if stage == "answer_1" else "{"
+        return httpx.Response(
+            status,
+            json={
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+            },
         )
+
+    client.client = httpx.Client(transport=httpx.MockTransport(completion))
+    with client.budget() as usage:
+        assert client.answer(1, values)["attempts"][0]["code"] == "transport"
+        with pytest.raises(InvalidModelOutput, match="корректный JSON"):
+            client.answer(2, {"answer_1_json": {}, "category_candidates_json": []})
+    assert usage["vlm_requests"] == 3
+
+
+@pytest.mark.parametrize("case,code", [("json", "json"), ("schema", "schema"), ("id", "candidate")])
+def test_answer2_output_diagnostics(case, code):
+    """Проверяет JSON, взаимоисключающие поля решений и UUID из контекста."""
+    client = SharedInference(Settings(inference_mode="mock"))
+    values = {"answer_1_json": {}, "category_candidates_json": []}
+    reply = client.mock_answer(2, values)
+    if case == "schema":
+        reply["decision"]["parent_id"] = "unexpected"
+    if case == "id":
+        reply["decision"] = {
+            "action": "assign_existing",
+            "category_id": "bb683614-e371-4c1a-863e-7d54daf75a40",
+        }
+    with pytest.raises(InvalidModelOutput) as failure:
+        client.validate_answer(2, values, "{" if case == "json" else json.dumps(reply), "stop")
     assert failure.value.code == code
 
 
@@ -108,60 +123,51 @@ def test_selected_broader_assigns_without_optional_fields(catalog, tmp_path):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("scenario", ["empty", "outage"])
-def test_hierarchy_stops_on_broader_and_rejects_wrong_use(catalog, tmp_path, monkeypatch, scenario):
-    """При пустой выдаче или недоступном Qdrant используются непосредственные дети SQL."""
-    root = catalog.create_category({"name": "Электрика", "reason": "Фикстура"}, "test", "root")
-    broad = catalog.create_category(
-        {"name": "Выключатели", "parent_id": root["id"], "reason": "Фикстура"}, "test", "broad"
-    )
-    catalog.create_category(
-        {"name": "Сенсорные выключатели", "parent_id": broad["id"], "reason": "Фикстура"},
-        "test",
-        "leaf",
+def test_sql_options_preserve_exclusions_without_tree_walk(
+    catalog, tmp_path, monkeypatch, scenario
+):
+    """SQL оставляет допустимые ветки и исключает медицинский омоним до модели."""
+    root = catalog.create_category(
+        {"name": "Выключатели концевые", "reason": "Фикстура"}, "test", "switch"
     )
     tray = catalog.create_category(
-        {
-            "name": "Лотки кабельные",
-            "parent_id": root["id"],
-            "reason": "Фикстура",
-            "exclusions": "Лоток почкообразный",
-        },
+        {"name": "Лотки кабельные", "reason": "Фикстура", "exclusions": "Лоток почкообразный"},
         "test",
         "tray",
     )
     catalog.index.sync()
-
-    def index_output(*args):
-        """Эмулирует пустой индекс или недоступность его HTTP-операций."""
-        if scenario == "outage":
-            raise DependencyUnavailable("Изолированный Qdrant outage")
-        return [], []
-
-    target = "request" if scenario == "outage" else "candidates"
-    monkeypatch.setattr(catalog.index, target, index_output)
     original = catalog.inference.mock_answer
+    if scenario == "outage":
+
+        def outage(*args):
+            """Вызывает текстовый режим поиска вместо доступа в Qdrant."""
+            raise DependencyUnavailable("Qdrant недоступен")
+
+        monkeypatch.setattr(catalog.index, "request", outage)
+    else:
+        rows = catalog.store.categories()
+        options = [candidate_view(r) for r in rows if str(r["id"]) in {root["id"], tray["id"]}]
+        monkeypatch.setattr(catalog.index, "candidates", lambda _: (options, []))
 
     def answer(step, values):
-        """Модель выбирает широкую ветку и ошибается на омониме «лоток»."""
-        if step != 3:
+        """Проверяет итоговый контекст и не выполняет дополнительные смысловые запросы."""
+        assert step in {1, 2}
+        if step == 1:
             return original(step, values)
-        current = values["current_category_json"]
-        children = {r["category_id"] for r in values["child_categories_json"]}
-        tray_name = "лоток" in values["normalized_record_json"]["name"].casefold()
-        if current is None:
-            assert root["id"] in children
-            return {"action": "select_child", "category_id": root["id"], "reason": "Электрика"}
-        if current["category_id"] == root["id"]:
-            assert broad["id"] in children
-            return {
-                "action": "select_child",
-                "category_id": tray["id"] if tray_name else broad["id"],
-                "reason": "Предполагаемая категория",
-            }
-        if tray_name:
-            return {"action": "select_current", "category_id": tray["id"], "reason": "Лотки"}
-        assert current["category_id"] == broad["id"] and children
-        return {"action": "select_current", "category_id": broad["id"], "reason": "Концевой тип"}
+        name = values["answer_1_json"]["source_product_name"]
+        candidates = values["category_candidates_json"]
+        ids = {row["category_id"] for row in candidates}
+        if "почкообразный" in name:
+            assert tray["id"] not in ids
+            return {**original(step, {**values, "category_candidates_json": []})}
+        assert root["id"] in ids
+        return {
+            **original(step, values),
+            "decision": {
+                "action": "assign_existing",
+                "category_id": root["id"],
+            },
+        }
 
     monkeypatch.setattr(catalog.inference, "mock_answer", answer)
     job = run_import(
@@ -174,15 +180,10 @@ def test_hierarchy_stops_on_broader_and_rejects_wrong_use(catalog, tmp_path, mon
             ],
         ),
     )
-    report = catalog.report(job)
-    assert report["items"][0]["category_id"] == broad["id"]
-    assert report["items"][1]["status"] == "needs_review"
-    assert report["items"][1]["category_id"] is None
-    with catalog.store.transaction() as unit:
-        events = unit.events(job, 0)
-        assert len([event for event in events if event["type"] == "classification.fallback"]) == 2
-        decisions = unit.all("classification_decisions")
-        assert all(str(decision["category_id"]) != tray["id"] for decision in decisions)
+    first, second = catalog.report(job)["items"]
+    assert first["category_id"] == root["id"]
+    assert second["category_id"] is None
+    assert catalog.item_detail(UUID(first["id"]))["vlm_requests"] == 2
 
 
 @pytest.mark.integration
@@ -272,21 +273,6 @@ def test_approved_category_exclusion(name, conflict):
     assert bool(approved_category_exclusion(name, category)) is conflict
 
 
-@pytest.mark.integration
-def test_bath_accessories_are_not_grounded_by_the_shape_of_a_tray(catalog):
-    """Утверждённые исключения категории ванной отклоняют медицинское изделие."""
-    candidate = {
-        "category_id": "candidate-from-tree",
-        "path_names": ["Сантехника", "Аксессуары для ванной комнаты"],
-        "review_status": "approved",
-        "exclusions": "Лоток почкообразный",
-    }
-    result = CategorySelection(category=candidate, strategy="hierarchical")
-    catalog.classifier.check_exclusions(result, {"name": "Лоток почкообразный"})
-    assert result.category is None
-    assert result.reason.startswith("Утверждённое исключение")
-
-
 def test_review_suggestions_use_only_compared_and_not_rejected_categories():
     """Предложения берутся из ответов моделей и ограничены входами соответствующего шага."""
     decision = {
@@ -322,56 +308,110 @@ def test_review_suggestions_use_only_compared_and_not_rejected_categories():
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("excluded", [False, True])
-def test_combined_uses_valid_hybrid_or_falls_back_on_exclusion(
-    catalog, tmp_path, monkeypatch, excluded
-):
-    """Годная общая категория принимается сразу, исключение запускает обход."""
-    name = "Кабель силовой ВВГнг"
-    root = catalog.create_category(
-        {
-            "name": "Кабель, провод",
-            "reason": "Фикстура",
-            "exclusions": name if excluded else None,
-        },
-        "test",
-        "root",
-    )
-    catalog.create_category(
-        {"name": "Силовой кабель", "parent_id": root["id"], "reason": "Фикстура"},
-        "test",
-        "leaf",
-    )
-    ancestor = next(r for r in catalog.store.categories() if str(r["id"]) == root["id"])
-    monkeypatch.setattr(catalog.index, "candidates", lambda _: ([candidate_view(ancestor)], []))
+def test_single_answer_creates_root_and_subcategory_without_ksr(catalog, tmp_path, monkeypatch):
+    """Два товара переиспользуют один устойчивый путь, название с цифрами допустимо."""
     original = catalog.inference.mock_answer
-    calls = []
 
     def answer(step, values):
-        """Проверяет фактический candidate-set, переданный модели на следующем шаге."""
-        if step != 3:
-            return original(step, values)
-        current = values["current_category_json"]
-        options = {r["category_id"] for r in values["child_categories_json"]}
-        calls.append((current["category_id"] if current else None, options))
-        if excluded:
-            assert current is None and root["id"] not in options
-            return {"action": "no_match", "category_id": None, "reason": "Ветка исключена"}
-        pytest.fail("Дополнительный ответ не нужен после корректного гибридного выбора")
+        """Одна и та же устойчивая ветка предложена независимо двумя обработчиками."""
+        base = original(step, values)
+        if step == 1:
+            return {**base, "purpose": "Соединение вычислительного оборудования"}
+        assert step == 2
+        return {
+            **base,
+            "decision": {
+                "action": "create_root",
+                "path": ["Сетевые системы", "Сетевые системы", "Разъёмы RJ45"],
+                "fallback_id": None,
+            },
+        }
 
     monkeypatch.setattr(catalog.inference, "mock_answer", answer)
-    job = run_import(catalog, input_file(tmp_path, [{"name": name}]))
-    item = catalog.report(job)["items"][0]
-    assert bool(calls) is excluded
-    assert item["category_id"] == (None if excluded else root["id"])
+    job = run_import(
+        catalog,
+        input_file(
+            tmp_path,
+            [
+                {"name": "Разъём RJ45 экранированный"},
+                {"name": "Разъём RJ45 обжимной"},
+            ],
+        ),
+    )
+    rows = catalog.report(job)["items"]
+    assert rows[0]["category_id"] == rows[1]["category_id"] and rows[0]["category_id"]
+    assert rows[0]["product_id"] != rows[1]["product_id"]
     with catalog.store.transaction() as unit:
-        evidence = unit.all("classification_decisions")[0]["evidence"]
-        assert evidence["vlm_requests"] <= catalog.settings.classification_vlm_budget
-        if excluded:
-            assert (
-                evidence["hybrid"]["purpose_conflict"]["rejected_category"]["category_id"]
-                == root["id"]
-            )
+        assert len(unit.all("category_origins", origin="automatic")) == 2
+        for record in (*unit.all("classification_decisions"), *unit.all("product_match_decisions")):
+            evidence = record["evidence"]
+            assert "answer_1" not in evidence
+            assert unit.get("product_understandings", evidence["understanding_id"])["answer_json"]
+
+
+@pytest.mark.integration
+def test_existing_deep_category_and_creation_limit(catalog, tmp_path, monkeypatch):
+    """Глубокий действующий узел назначается, образование новой пятой ступени отклоняется."""
+    parent = None
+    for name in ("Связь", "Монтаж связи", "Комплектующие связи", "Серверные узлы"):
+        parent = catalog.create_category(
+            {"name": name, "parent_id": parent, "reason": "Фикстура"}, "test", name
+        )["id"]
+    with catalog.store.transaction() as unit:
+        legacy = unit.add(
+            "categories",
+            parent_id=UUID(parent),
+            name="Сетевые шасси",
+            slug="legacy-network-fixture",
+            sort_order=0,
+            source="custom",
+            is_assignable=True,
+            review_status="provisional",
+        )["id"]
+    options = [
+        candidate_view(row)
+        for row in catalog.store.categories()
+        if str(row["id"]) in {parent, str(legacy)}
+    ]
+    monkeypatch.setattr(catalog.index, "candidates", lambda _: (options, []))
+    original = catalog.inference.mock_answer
+
+    def answer(step, values):
+        """Имитирует корректное назначение и расширение с безопасным запасным узлом."""
+        reply = original(step, values)
+        if step == 1:
+            return reply
+        assert step == 2
+        name = values["answer_1_json"]["source_product_name"]
+        chosen = (
+            {"action": "assign_existing", "category_id": str(legacy)}
+            if "шасси" in name
+            else {
+                "action": "create_subcategory",
+                "parent_id": parent,
+                "path": ["Серверные стойки 19″"],
+                "fallback_id": parent,
+            }
+        )
+        return {**reply, "decision": chosen}
+
+    monkeypatch.setattr(catalog.inference, "mock_answer", answer)
+    job = run_import(
+        catalog,
+        input_file(
+            tmp_path,
+            [
+                {"name": "Серверное шасси для коммутатора"},
+                {"name": "Опора серверной стойки 19″"},
+            ],
+        ),
+    )
+    first, second = catalog.report(job)["items"]
+    assert first["category_id"] == str(legacy) and second["category_id"] == parent
+    detail = catalog.item_detail(UUID(second["id"]))
+    assert detail["classification_proposal"]["path"] == ["Серверные стойки 19″"]
+    assert detail["vlm_requests"] == 2
+    assert all(row["name"] != "Серверные стойки 19″" for row in catalog.store.categories())
 
 
 @pytest.mark.integration

@@ -7,7 +7,7 @@ mkdir -p .tmp/{reports,coverage,logs,temp,pycache,browser}
 dc=(docker compose -f compose.test.yaml)
 mode="${1:-}"
 if [[ "$mode" == '--live' || "$mode" == '--classification-live' || "$mode" == '--ksr-live' ]]; then
-    if [[ "$mode" != '--ksr-live' ]]; then
+    if [[ "$mode" == '--live' ]]; then
         test -f examples/aitim_200_raw.json && test -f data/fixtures/categories_fixture.dump || { echo 'LIVE требует AITIM-200 и approved fixture dump'; exit 1; }
     fi
     docker network inspect ai-shared >/dev/null

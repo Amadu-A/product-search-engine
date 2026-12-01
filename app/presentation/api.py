@@ -455,10 +455,10 @@ def create_app(service=None) -> FastAPI:
         """Возвращает карточку, полный путь категории и исходные ссылки."""
         with service.store.transaction() as unit:
             row = unit.product_detail(product_id)
-        if row is None:
-            raise HTTPException(404, "Товар не найден")
-        understanding = row["attributes"].get("understanding") or {}
-        row["features"] = understanding.get("attributes", [])
+            if row is None:
+                raise HTTPException(404, "Товар не найден")
+            _, understanding = unit.product_understanding(row)
+        row["features"] = (understanding or {}).get("attributes", [])
         profile = row["attributes"].get("identity_profile")
         if profile:
             row.update(mark=claim_value(profile, "mark"), series=claim_value(profile, "series"))

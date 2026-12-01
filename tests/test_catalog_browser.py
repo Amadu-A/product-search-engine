@@ -214,9 +214,7 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
             unresolved=True,
             reason="Недостаточно сведений для выбора подкатегории",
             candidates=[rows[manual["id"]]],
-            evidence={
-                "answer_2": {"status": "needs_review", "compared_candidate_ids": [manual["id"]]}
-            },
+            suggested_id=manual["id"],
         )
 
     monkeypatch.setattr(service.classifier, "select", choose)

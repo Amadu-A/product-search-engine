@@ -4,14 +4,17 @@
 import hashlib
 import json
 import re
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 import httpx
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 
+from app.application.category_selection import candidate_view
 from app.domain.catalog import DependencyUnavailable, fingerprint, json_value, query_attributes
 
 
@@ -33,6 +36,8 @@ class CategoryIndex:
         )
         self.alias = settings.qdrant_collection_alias
         self.event_ids = []
+        self.search_lock = Lock()
+        self.search_tree = None
         if not re.fullmatch(r"product_taxonomy_categories_[a-zA-Z0-9_-]+", self.alias):
             raise ValueError(
                 "Qdrant alias должен принадлежать namespace product_taxonomy_categories_"
@@ -310,23 +315,34 @@ class CategoryIndex:
             "previous_collection": current,
         }
 
+    def search_projection(self) -> tuple[dict, dict]:
+        """Привязывает карту узлов и непосредственных детей к текущей ревизии."""
+        revision, rows = self.store.index_snapshot()
+        with self.search_lock:
+            if self.search_tree and self.search_tree[0] == revision:
+                return self.search_tree[1:]
+            by_id, children = {}, defaultdict(list)
+            for row in rows:
+                if not row["ancestors_active"] or row["review_status"] == "deprecated":
+                    continue
+                key = str(row["id"])
+                by_id[key] = row
+                children[str(row["parent_id"])].append(key)
+            for siblings in children.values():
+                siblings.sort(key=lambda key: (by_id[key]["sort_order"], key))
+            if self.search_tree is None or revision >= self.search_tree[0]:
+                self.search_tree = revision, by_id, children
+            return by_id, children
+
     def candidates(self, understanding: dict) -> tuple[list[dict], list[str]]:
-        """RRF dense/lexical с разрешёнными предками и обязательной SQL-проверкой UUID."""
-        rows = [
-            r
-            for r in self.store.index_snapshot()[1]
-            if r["is_active"]
-            and r["ancestors_active"]
-            and r["is_assignable"]
-            and r["review_status"] != "deprecated"
-        ]
-        by_id = {str(r["id"]): r for r in rows}
+        """Объединяет поиск с предками и ближайшими соседями из согласованного SQL-дерева."""
+        by_id, children = self.search_projection()
         tokens = set(
             re.findall(
-                r"\w+",
+                r"\w{3,}",
                 " ".join(
-                    str(understanding.get(k) or "")
-                    for k in ("product_type", "generic_type", "purpose")
+                    str(understanding.get(key) or "")
+                    for key in ("product_type", "generic_type", "purpose", "source_name")
                 ).casefold(),
             )
         )
@@ -334,8 +350,12 @@ class CategoryIndex:
         warnings, dense = [], []
         try:
             state = self.status()
-            if state["status"] != "ready" or state["pending_events"]:
-                raise DependencyUnavailable("Индекс отстаёт")
+            self.inference.ensure_revision(embedding=True)
+            if (
+                state["status"] != "ready"
+                or state["embedding_model_revision"] != self.inference.embedding_revision
+            ):
+                raise DependencyUnavailable("Векторная проекция недоступна")
             blank = "не указано"
             query = self.contract["query_document"]["template"].format(
                 product_type=understanding.get("product_type") or blank,
@@ -351,7 +371,7 @@ class CategoryIndex:
                     "query": self.inference.embed([query])[0],
                     "using": "dense",
                     "limit": 20,
-                    "with_payload": True,
+                    "with_payload": False,
                 },
             )
             dense = [str(p["id"]) for p in result["points"] if str(p["id"]) in by_id]
@@ -362,36 +382,20 @@ class CategoryIndex:
             for rank, key in enumerate(ranking, 1):
                 scores[key] = scores.get(key, 0) + 1 / (60 + rank)
         ordered = sorted(scores, key=lambda key: (-scores[key], key))
-        selected = ordered[: max(1, self.settings.category_candidate_top_k - 2)]
-        for key in list(selected):
-            for ancestor in reversed(by_id[key]["path_ids"][:-1]):
-                if ancestor in by_id and ancestor not in selected:
-                    selected.append(ancestor)
-        selected.extend(key for key in ordered if key not in selected)
-        output = []
-        for key in selected[: self.settings.category_candidate_top_k]:
-            row = by_id[key]
-            reviewed = row["review_status"] == "approved"
-            output.append(
-                {
-                    "category_id": key,
-                    **{
-                        k: row[k]
-                        for k in (
-                            "name",
-                            "path_ids",
-                            "path_names",
-                            "is_active",
-                            "is_assignable",
-                            "review_status",
-                        )
-                    },
-                    "description": row["semantic_description"] if reviewed else None,
-                    "purpose": row["semantic_purpose"] if reviewed else None,
-                    "exclusions": row["semantic_exclusions"] if reviewed else None,
-                    "ancestor_exclusions": row["ancestor_exclusions"],
-                    "score": scores.get(key, 0),
-                    "retrieval_method": "lexical" if warnings else "rrf_dense_lexical",
-                }
+        selected = ordered[: self.settings.category_candidate_top_k]
+        branch = dict.fromkeys(
+            ancestor
+            for key in selected[:4]
+            for ancestor in reversed(by_id[key]["path_ids"])
+            if ancestor in by_id
+        )
+        related = list(
+            dict.fromkeys(
+                [
+                    *selected,
+                    *branch,
+                    *(child for parent in branch for child in children[parent][:3]),
+                ]
             )
-        return output, warnings
+        )[:24]
+        return [candidate_view(by_id[key]) for key in related], warnings

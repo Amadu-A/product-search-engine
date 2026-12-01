@@ -162,7 +162,8 @@ docker compose --env-file .env.example --env-file .env run --rm --no-deps app im
 на автоматической проверке. В карточке можно утвердить предложенную категорию одним
 нажатием. Вкладки «Товары» и «Категории» позволяют убрать записи из каталога с
 подтверждением и сохранением истории.
-Проверка A/B/C на aistation: `bash scripts/test.sh --classification-live`.
+Предметная live-проверка одношаговой классификации на aistation:
+`bash scripts/test.sh --classification-live`.
 [Реализация и проверки 02.4](docs/reports/stage-02-4.md).
 [Исправления после ревью 75e1198](docs/reports/stage-02-4-review.md).
 [Сравнение с рабочим импортом AITIM-200](docs/reports/stage-02-4-aitim-followup.md).

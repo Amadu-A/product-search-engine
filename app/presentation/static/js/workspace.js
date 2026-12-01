@@ -274,6 +274,8 @@ function renderItemDetail() {
   $('#detail-title').textContent = detail ? detail.normalized?.normalized_name || 'Без наименования' : 'Выберите позицию';
   $('#detail-technical').hidden = !detail;
   $('#detail-reason').hidden = true;
+  $('#detail-outcome').hidden = true;
+  $('#detail-proposal').hidden = true;
   $('#suggestions').hidden = true;
   $('#detail-summary').textContent = '';
   updateReviewActions();
@@ -285,6 +287,16 @@ function renderItemDetail() {
       .find(decision => decision.evidence?.answer_1)?.evidence.answer_1;
   $('#detail-summary').textContent = [answer?.product_type, answer?.purpose].filter(Boolean).join(' · ') ||
     (detail.item.status === 'pending' ? 'Ожидает обработки' : 'Тип изделия пока не определён');
+  const count = Number.isInteger(detail.vlm_requests) ? ` · Вызовы VLM: ${detail.vlm_requests}` : '';
+  $('#detail-outcome').textContent = (labels[detail.item.status] || detail.item.status) + count;
+  $('#detail-outcome').hidden = false;
+  const proposal = detail.classification_proposal;
+  if (proposal?.path?.length) {
+    const parent = state.categories.find(category => category.id === proposal.parent_id);
+    const path = [...(parent?.path_names || []), ...proposal.path];
+    $('#detail-proposal').textContent = 'Предложено создать: ' + path.join(' → ');
+    $('#detail-proposal').hidden = false;
+  }
   const inputIssues = {invalid_record:'Некорректная исходная запись', invalid_output:'Некорректный ответ модели',
     inference_unavailable:'Сервис распознавания временно недоступен', processing_error:'Ошибка обработки',
     taxonomy_changed:'Категория изменилась во время обработки'};
@@ -292,7 +304,7 @@ function renderItemDetail() {
   const reason = detail.product?.status === 'retired' ? 'Товар удалён из каталога.' :
     detail.classification_reason || issue || answer?.reason;
   $('#detail-reason').textContent = reason || '';
-  $('#detail-reason').hidden = !reason;
+  $('#detail-reason').hidden = !reason || reason === $('#detail-summary').textContent;
   const suggestions = detail.suggested_categories || [];
   $('#suggestions').hidden = !suggestions.length;
   $('#suggested-categories').replaceChildren(...suggestions.map(category => {

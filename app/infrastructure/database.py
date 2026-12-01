@@ -60,6 +60,14 @@ categories = sa.Table(
     sa.CheckConstraint("jsonb_typeof(quality_flags) = 'array'", name="ck_categories_quality_flags"),
     sa.Index("ix_categories_parent_id", "parent_id"),
 )
+categories.append_constraint(
+    sa.Index(
+        "ix_categories_lexical",
+        sa.func.to_tsvector(sa.literal_column("'russian'"), categories.c.name),
+        postgresql_using="gin",
+        postgresql_where=categories.c.is_active,
+    )
+)
 import_runs = sa.Table(
     "taxonomy_import_runs",
     metadata,
@@ -205,7 +213,7 @@ def check_database(engine: Engine) -> dict:
         revision = connection.execute(
             sa.text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-        if revision != "0007_ksr_catalog":
+        if revision != "0008_category_search":
             raise TaxonomyError("Версия schema не соответствует приложению")
         count = connection.execute(sa.select(sa.func.count()).select_from(categories)).scalar_one()
     return {"status": "ready", "revision": revision, "categories": count}

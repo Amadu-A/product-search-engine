@@ -1,198 +1,199 @@
 # tests/test_classification_live.py
-"""Сравнивает три политики на AITIM-200 с живыми shared VLM и embedding."""
+"""Сравнивает одну предметную выборку на реальном VLM с отдельными SQL и Qdrant."""
 
-import hashlib
 import json
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from statistics import mean
 from time import perf_counter
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
 
 from app.catalog_bootstrap import build_catalog
-from app.domain.catalog import (
-    DependencyUnavailable,
-    InvalidModelOutput,
-    is_bare_identifier,
-    raw_type_understanding,
-)
+from app.domain.catalog import evidence_bundle
 from app.settings import Settings
-from tests.catalog_fixture import restore_categories
+from tests.test_catalog_pipeline import catalog as catalog
+from tests.test_catalog_pipeline import input_file
+from tests.test_ksr import workbook
 
 pytestmark = [pytest.mark.integration, pytest.mark.live]
 
+CONTROL_NAMES = (
+    "Воздушный клапан для круглых каналов LuftMeer LM DUCT R 250 /V.1",
+    "Труба водопроводная ПВХ 110 мм",
+    "Труба медная общего назначения 15 мм",
+    "Труба медная для кондиционирования 1/4 дюйма",
+    "Труба капиллярная из нержавеющей стали",
+    "Клей для труб ПВХ",
+    "Клапан запорный для водоснабжения",
+    "Полка монтажная для серверной стойки 19″",
+    "Разъём RJ45 для витой пары",
+    "Блок защиты коммутационный БЗК исп.01 Болид",
+    "Бордюрная лента ГОФРА Б-10/9",
+    "Клапан противопожарный огнезадерживающий",
+    "Лоток кабельный перфорированный металлический 200×100×3000",
+    "Лоток почкообразный медицинский",
+)
 
-def diagnostics(value):
-    """Извлекает все учтённые технические попытки, включая исправленные."""
-    if isinstance(value, list):
-        for item in value:
-            yield from diagnostics(item)
-    elif isinstance(value, dict):
-        if {"step", "code", "raw_response_text"} <= value.keys():
-            yield value
-        else:
-            for item in value.values():
-                yield from diagnostics(item)
 
-
-def silent_event(kind, message, data):
-    """В сравнении наблюдаемые шаги хранятся в audit, без SSE-записей трёх прогонов."""
-
-
-def compare_row(service, item):
-    """Подаёт общий answer_1 всем стратегиям, учитывая его цену в каждой."""
-    with service.store.transaction() as unit:
-        norm = unit.get("normalized_records", item["normalized_record_id"])
-    fields = norm["attributes"]["fields"]
-    start = perf_counter()
-    with service.inference.budget() as common:
-        try:
-            answer = service.understand(item, norm, common)
-        except InvalidModelOutput:
-            answer = raw_type_understanding(fields)
-            if answer:
-                common["understanding_origin"] = "raw_name"
-        except DependencyUnavailable as error:
-            answer = None
-            common["dependency_error"] = str(error)
-    common_seconds = perf_counter() - start
-    decisions = {}
-    eligible = (
-        answer
-        and answer["status"] == "recognized"
-        and answer["product_type"]
-        and answer["record_kind"] == "product_candidate"
-        and not is_bare_identifier(fields)
-    )
-    strategies = ("hybrid", "hierarchical", "combined")
-    shift = item["item_position"] % len(strategies)
-    for strategy in (*strategies[shift:], *strategies[:shift]):
-        with service.inference.budget() as usage:
-            usage["vlm_requests"] = common["vlm_requests"]
-            started = perf_counter()
-            result = (
-                service.classifier.select(fields, answer, silent_event, strategy)
-                if eligible
-                else None
+def prepare_categories(service):
+    """Воссоздаёт конкурирующие узкие ветки, широкие родители и нормативные кандидаты."""
+    for name, children in {
+        "Вентиляция и кондиционирование": [
+            "Пластиковые воздуховоды",
+            "Трубы для кондиционирования",
+        ],
+        "Трубы и фитинги": ["Трубы ПВХ", "Медные трубы", "Нержавеющие трубы"],
+        "Противопожарное оборудование": ["Пожарная арматура", "Пожарные клапаны"],
+        "Электромонтаж": ["Кабельные лотки", "Разъёмы RJ45"],
+        "Медицинские изделия": ["Медицинские лотки"],
+        "Сетевое оборудование": ["Серверные стойки 19″"],
+        "Сад и благоустройство": ["Бордюры"],
+    }.items():
+        parent = service.create_category({"name": name, "reason": "Фикстура"}, "test", name)
+        for child in children:
+            service.create_category(
+                {"name": child, "parent_id": parent["id"], "reason": "Фикстура"}, "test", child
             )
-            if result and result.category:
-                with service.store.transaction() as unit:
-                    row = unit.assignable_path(result.category["category_id"])
-                    assert row and row["path_ids"] == result.category["path_ids"]
-            decisions[strategy] = {
-                "vlm_requests": usage["vlm_requests"],
-                "seconds": common_seconds + perf_counter() - started,
-                "category": result.category if result else None,
-                "reason": result.reason
-                if result
-                else common.get("dependency_error", "Тип изделия не подтверждён"),
-                "evidence": result.evidence if result else {},
-            }
-    return {
-        "row": item["row_number"],
-        "answer_1": answer,
-        "common": common,
-        "strategies": decisions,
-    }
+    service.index.sync()
 
 
-def summarize(rows, gold):
-    """Считает измеренные показатели и применяет только предоставленную Gold-разметку."""
-    output = {}
-    for strategy in ("hybrid", "hierarchical", "combined"):
-        results = [row["strategies"][strategy] for row in rows]
-        errors = Counter(
-            (str(issue["step"]), issue["code"])
-            for row, result in zip(rows, results, strict=True)
-            for issue in diagnostics([row["common"], result["evidence"]])
-        )
-        classified = sum(bool(r["category"]) for r in results)
-        checked = [
-            (gold[str(row["row"])], r)
-            for row, r in zip(rows, results, strict=True)
-            if str(row["row"]) in gold
-        ]
-        checked_assigned = sum(bool(r["category"]) for _, r in checked)
-        relevant = sum(bool(ids) for ids, _ in checked)
-        correct = sum(
-            bool(r["category"] and r["category"]["category_id"] in ids) for ids, r in checked
-        )
-        requests = sum(r["vlm_requests"] for r in results)
-        failure_records = sum(
-            bool(list(diagnostics([row["common"], r["evidence"]])))
-            for row, r in zip(rows, results, strict=True)
-        )
-        output[strategy] = {
-            "assigned": classified,
-            "assignment_rate": classified / len(rows),
-            "vlm_requests": requests,
-            "sum_row_seconds": round(sum(r["seconds"] for r in results), 2),
-            "invalid_attempts": {"/".join(key): count for key, count in errors.items()},
-            "records_with_invalid_output": failure_records,
-            "invalid_output_row_rate": failure_records / len(rows),
-            "gold_rows": len(checked),
-            "gold_assigned": checked_assigned,
-            "gold_classifiable": relevant,
-            "precision": correct / checked_assigned if checked_assigned else None,
-            "recall": correct / relevant if relevant else None,
-        }
-    return output
-
-
-def test_aitim200_classification_comparison(db_engine, tmp_path):
-    """Обрабатывает настоящие 200 строк и сохраняет наблюдения после каждой строки."""
+def test_live_classification_control(catalog, tmp_path, monkeypatch):
+    """Измеряет фактические обращения, назначения, открытия веток и время по каждой строке."""
     if not Settings().live_smoke_enabled:
-        pytest.skip("Сравнение требует отдельного --classification-live")
-    path = Path("examples/aitim_200_raw.json")
-    sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    assert sha == "a160f659c44bab5f36623d629a9740882ccb2ec5b7f8683bb06ae5b4fded8f28"
-    assert restore_categories(db_engine)["categories"] == 2540
-    settings = Settings(
-        inference_mode="live",
-        job_transport="postgres",
-        upload_dir=tmp_path / "uploads",
-        qdrant_collection_alias="product_taxonomy_categories_comparison_" + uuid4().hex,
+        pytest.skip("Отдельная проверка bash scripts/test.sh --classification-live")
+    service = build_catalog(
+        catalog.settings.model_copy(update={"inference_mode": "live"}), catalog.store.engine
     )
-    service = build_catalog(settings, db_engine)
-    index = service.index.sync()
-    assert index["points"] == 2540
-    identifier = service.upload([(path.name, path)])["job"]["id"]
-    service.start(identifier, "comparison")
+    service.inference.check_availability()
+    prepare_categories(service)
+    xlsx = tmp_path / "ksr.xlsx"
+    xlsx.write_bytes(workbook())
+    imported = service.ksr.import_file(xlsx, True)
+    service.ksr.publish(imported["sha256"])
+    names = CONTROL_NAMES[:1] if os.environ.get("CLASSIFICATION_LUFTMEER_ONLY") else CONTROL_NAMES
+    path = input_file(
+        tmp_path,
+        [
+            {"name": name, "unit": "м" if name.startswith(("Труба", "Лоток кабельный")) else "шт"}
+            for name in names
+        ],
+    )
+    job = service.upload([(path.name, path)])["job"]["id"]
+    service.start(job, "test-0361")
+    assert service.store.claim_job(job) == job
     with service.store.transaction() as unit:
-        items = sorted(
-            unit.all("ingest_job_items", job_id=UUID(identifier)), key=lambda row: row["row_number"]
+        items = unit.all("ingest_job_items", job_id=UUID(job))
+        first = min(items, key=lambda row: row["row_number"])
+        norm = unit.get("normalized_records", first["normalized_record_id"])
+    saved = Path(".tmp/reports/stage0361-luftmeer-understanding.json")
+    values = {
+        "evidence_bundle_json": evidence_bundle(
+            str(norm["id"]),
+            {"fields": norm["attributes"]["fields"]},
+            norm["attributes"]["locator"],
+            service.settings.inference_max_input_chars,
         )
-    assert len(items) == 200
-    gold_path = Path("examples/aitim_200_gold.json")
-    gold = json.loads(gold_path.read_bytes()) if gold_path.is_file() else {}
-    rows = []
-    reports = Path(".tmp/reports")
-    reports.mkdir(parents=True, exist_ok=True)
-    begun = perf_counter()
-    with (
-        ThreadPoolExecutor(max_workers=settings.inference_concurrency) as pool,
-        (reports / "classification-aitim200.jsonl").open("w", encoding="utf-8") as stream,
-    ):
-        for row in pool.map(lambda item: compare_row(service, item), items):
-            rows.append(row)
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-            stream.flush()
-            if len(rows) % 10 == 0:
-                print(f"AITIM-200: {len(rows)}/200", flush=True)
-    summary = {
-        "mode": "LIVE",
-        "source_sha256": sha,
-        "rows": len(rows),
-        "points": index["points"],
-        "embedding_dimensions": index["embedding_dimensions"],
-        "vlm_revision": service.inference.model_revision,
-        "elapsed_seconds": perf_counter() - begun,
-        "classification": summarize(rows, gold),
     }
-    (reports / "classification-aitim200.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if saved.exists():
+        fixture = json.loads(saved.read_text(encoding="utf-8"))
+        assert fixture["name"] == CONTROL_NAMES[0]
+        recognized = fixture["answer"]
+    else:
+        recognized = {
+            **service.inference.mock_answer(1, values),
+            "product_type": "Воздушный клапан для круглых вентиляционных каналов",
+            "purpose": "Управление потоком воздуха в вентиляционном канале",
+        }
+    assert recognized["status"] == "recognized"
+    with service.store.transaction() as unit:
+        unit.save_understanding(
+            norm["id"],
+            service.inference.provenance(1, values),
+            {
+                "answer_json": recognized,
+                "raw_response_text": json.dumps(recognized, ensure_ascii=False),
+            },
+        )
+
+    current = ContextVar("classification_comparison_item", default=None)
+    measurements = {}
+    original_budget, original_process = service.inference.budget, service.process_item
+
+    @contextmanager
+    def count_requests():
+        """Считает все попытки внутри бюджетного контекста одной строки."""
+        with original_budget() as usage:
+            try:
+                yield usage
+            finally:
+                if row := current.get():
+                    measurements[row]["calls"] = usage["vlm_requests"]
+
+    def timed_process(item):
+        """Измеряет время обработки отдельной позиции, включая поиск кандидатов."""
+        key = str(item["id"])
+        token = current.set(key)
+        started = perf_counter()
+        measurements[key] = {"calls": 0}
+        try:
+            original_process(item)
+        finally:
+            measurements[key]["seconds"] = round(perf_counter() - started, 3)
+            current.reset(token)
+
+    monkeypatch.setattr(service.inference, "budget", count_requests)
+    monkeypatch.setattr(service, "process_item", timed_process)
+    started = perf_counter()
+    service.process(job)
+    total = perf_counter() - started
+    report = service.report(job)
+    with service.store.transaction() as unit:
+        automatic = [
+            row for row in unit.all("category_origins") if row["origin"] in {"ksr", "automatic"}
+        ]
+        matches = {str(row["product_id"]): row for row in unit.all("product_resource_matches")}
+    tree = {str(row["id"]): row["path_names"] for row in service.store.categories()}
+    rows = []
+    for name, item in zip(names, report["items"], strict=True):
+        ksr = matches.get(item["product_id"], {})
+        rows.append(
+            {
+                "name": name,
+                "status": item["status"],
+                "path": tree.get(item["category_id"]),
+                "ksr_group": ksr.get("group_code"),
+                "ksr_resource": ksr.get("resource_code"),
+                **measurements[item["id"]],
+            }
+        )
+    tag = os.environ.get("CLASSIFICATION_COMPARISON_TAG", "current")
+    summary = {
+        "version": tag,
+        "mode": "live",
+        "vlm_requests": sum(row["calls"] for row in rows),
+        "mean_seconds": round(mean(row["seconds"] for row in rows), 3),
+        "max_seconds": max(row["seconds"] for row in rows),
+        "total_seconds": round(total, 3),
+        "assigned": sum(row["status"] == "assigned" for row in rows),
+        "technical": report["job"]["technical_error_count"],
+        "created_categories": len(automatic),
+        "rows": rows,
+    }
+    filename = Path(".tmp/reports") / f"stage0361-live-{tag}.json"
+    filename.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    assert report["job"]["processed_count"] == len(names)
+    if tag != "baseline":
+        assert rows[0]["calls"] <= 2
+        assert all(row["calls"] <= 3 for row in rows)
+        if len(rows) > 1:
+            medium = " ".join(rows[-1]["path"] or []).casefold()
+            assert "кабель" not in medium and "ванн" not in medium
+        valve = " ".join(rows[0]["path"] or []).casefold()
+        assert "пластиковые воздуховоды" not in valve
+        if len(rows) == 1:
+            assert rows[0]["calls"] == 1 and rows[0]["status"] == "assigned"
+            assert len(rows[0]["path"]) == len(set(rows[0]["path"]))

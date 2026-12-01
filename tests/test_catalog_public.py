@@ -31,7 +31,7 @@ def test_catalog_rejects_unsafe_source_link(value):
 
 
 @pytest.mark.integration
-def test_public_catalog_contract_and_candidate_directories(catalog, tmp_path):
+def test_public_catalog_contract_and_candidate_directories(catalog, tmp_path, monkeypatch):
     """Импорт пополняет справочники, а витрина читает ветку, карточку и историческую цену."""
     parent = catalog.create_category(
         {"name": "Синтетическая техника", "reason": "Тест"}, "test", "p"
@@ -39,6 +39,7 @@ def test_public_catalog_contract_and_candidate_directories(catalog, tmp_path):
     leaf = catalog.create_category(
         {"name": "Синтетические кабели", "parent_id": parent["id"], "reason": "Тест"}, "test", "l"
     )
+    monkeypatch.setattr(catalog.index, "candidates", lambda _: ([], []))
     job = run_import(
         catalog,
         input_file(

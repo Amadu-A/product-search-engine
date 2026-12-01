@@ -156,35 +156,29 @@ class CatalogStore:
         return rows
 
     def lexical_categories(self, tokens: set[str], limit: int = 20) -> list[str]:
-        """Ранжирует в PostgreSQL имена, пути и approved aliases параметризованным запросом."""
+        """Использует полнотекстовые индексы имён и алиасов без обхода дерева."""
         words = sorted(tokens)[:24]
         if not words:
             return []
-        cases = [
-            f"CASE WHEN lower(search_text) LIKE :word_{i} THEN 1 ELSE 0 END"
-            for i in range(len(words))
-        ]
-        score = " + ".join(cases)
-        query = sa.text(
-            """
-            WITH RECURSIVE tree AS (
-              SELECT id,parent_id,name::text AS path FROM categories WHERE parent_id IS NULL
-              UNION ALL
-              SELECT c.id,c.parent_id,t.path || ' > ' || c.name
-              FROM categories c JOIN tree t ON c.parent_id=t.id
-            ), docs AS (
-              SELECT t.id,t.path || ' ' || coalesce(string_agg(a.alias,' '),'') AS search_text
-              FROM tree t LEFT JOIN category_aliases a ON a.category_id=t.id AND a.status='approved'
-              GROUP BY t.id,t.path
-            ) SELECT id FROM docs WHERE ("""
-            + score
-            + ")>0 ORDER BY ("
-            + score
-            + ") DESC,id LIMIT :limit"
-        )
-        params = {f"word_{i}": "%" + word.replace("_", r"\_") + "%" for i, word in enumerate(words)}
+        query = sa.text("""
+            WITH input AS (SELECT websearch_to_tsquery('russian', :terms) AS term),
+            matches AS (
+                SELECT id, ts_rank(to_tsvector('russian',name),term) AS rank
+                FROM categories CROSS JOIN input
+                WHERE is_active AND review_status <> 'deprecated'
+                AND to_tsvector('russian',name) @@ term
+                UNION ALL
+                SELECT category_id, ts_rank(to_tsvector('russian',alias),term)
+                FROM category_aliases CROSS JOIN input
+                WHERE status='approved' AND to_tsvector('russian',alias) @@ term
+            )
+            SELECT id FROM matches GROUP BY id ORDER BY max(rank) DESC,id LIMIT :limit
+        """)
         with self.engine.connect() as connection:
-            return [str(row[0]) for row in connection.execute(query, {**params, "limit": limit})]
+            return [
+                str(row[0])
+                for row in connection.execute(query, {"terms": " OR ".join(words), "limit": limit})
+            ]
 
     @contextmanager
     def inference_slot(self, limit: int, timeout: float):
@@ -383,7 +377,7 @@ class CatalogSession:
             .values(job_id=job_id, file_id=file_id, source_run_id=run_id)
         )
 
-    def save_understanding(self, normalized_id, provenance: dict, result: dict) -> None:
+    def save_understanding(self, normalized_id, provenance: dict, result: dict):
         """Заполняет cache; техническую ошибку допускает заменить успешным retry."""
         table = self.table("product_understandings")
         values = {
@@ -407,6 +401,38 @@ class CatalogSession:
                 where=table.c.status.in_(["invalid_output", "unavailable"]),
             )
         )
+        return self.all("product_understandings", normalized_record_id=normalized_id, **provenance)[
+            0
+        ]["id"]
+
+    def best_understanding(self, normalized_id, mock: bool) -> dict | None:
+        """Выбирает ранее проверенное распознавание неизменяемой нормализованной строки."""
+        answers = self.table("product_understandings")
+        mode = answers.c.model_revision.startswith("mock")
+        statement = (
+            sa.select(answers)
+            .where(
+                answers.c.normalized_record_id == normalized_id,
+                answers.c.status == "recognized",
+                answers.c.answer_json.is_not(None),
+                mode if mock else ~mode,
+            )
+            .order_by(answers.c.created_at.desc(), answers.c.id)
+            .limit(1)
+        )
+        row = self.connection.execute(statement).mappings().first()
+        return dict(row) if row else None
+
+    def product_understanding(self, product: dict) -> tuple[dict, dict | None]:
+        """Читает авторитетное распознавание вместе с полями того же предложения."""
+        fields = {"name": product["canonical_name"], "unit": product["unit_code"]}
+        attributes = product["attributes"]
+        reference = attributes.get("understanding_id")
+        if reference:
+            answer = self.get("product_understandings", reference)
+            normalized = self.get("normalized_records", answer["normalized_record_id"])
+            return normalized["attributes"]["fields"], answer["answer_json"]
+        return fields, attributes.get("understanding")
 
     def events(self, job_id, after: int, limit: int = 100) -> list[dict]:
         """Читает cursor только указанного job без пропуска событий после reconnect."""
@@ -418,6 +444,19 @@ class CatalogSession:
             .limit(limit)
         )
         return [dict(row) for row in self.connection.execute(query).mappings()]
+
+    def latest_item_inference(self, item_id) -> dict:
+        """Восстанавливает число фактических вызовов последней попытки обработки."""
+        events = self.table("ingest_job_events")
+        return (
+            self.connection.scalar(
+                sa.select(events.c.data)
+                .where(events.c.item_id == item_id, events.c.type == "item.inference")
+                .order_by(events.c.event_id.desc())
+                .limit(1)
+            )
+            or {}
+        )
 
     def command(self, actor: str, key: str, request: dict) -> dict | None:
         """Сериализует ключ команды и запрещает повтор ключа с другим содержимым."""
@@ -1283,10 +1322,41 @@ class CatalogSession:
             ],
         }
 
-    def automatic_category(self, proposal, fields, answer, selected, revision, daily_limit):
+    def automatic_category_path(self, proposal, fields, answer, selected, revision, daily_limit):
+        """Утверждает весь путь одной транзакцией или откатывает промежуточные узлы."""
+        from app.domain.catalog import normalized_key
+
+        parent = proposal["parent_id"]
+        row = self.assignable_path(parent, allow_parent=True) if parent else None
+        with self.connection.begin_nested() as savepoint:
+            for name in proposal["path"]:
+                if row and normalized_key(row["name"]) == normalized_key(name):
+                    note = "Подходящая категория уже существует"
+                    continue
+                row, note = self.automatic_category(
+                    {"name": name, "parent_id": parent, "reason": proposal["reason"]},
+                    fields,
+                    answer,
+                    selected,
+                    revision,
+                    daily_limit,
+                    allow_branch=True,
+                )
+                if row is None:
+                    savepoint.rollback()
+                    return None, note
+                parent = str(row["id"])
+            if not row["is_assignable"]:
+                savepoint.rollback()
+                return None, "Конечная категория недоступна для назначения"
+        return row, note
+
+    def automatic_category(
+        self, proposal, fields, answer, selected, revision, daily_limit, *, allow_branch=False
+    ):
         """Добавляет устойчивую подкатегорию под блокировкой дерева или находит её дубль."""
         from app.domain.catalog import approved_category_exclusion, normalize_text, normalized_key
-        from app.domain.product_identity import identity_profile, literal
+        from app.domain.product_identity import identity_profile, literal, source_features
 
         name = normalize_text(proposal["name"])
         if (
@@ -1301,18 +1371,21 @@ class CatalogSession:
             literal(row["value"], name)
             for field, row in claims.items()
             if field in {"brand", "manufacturer", "mpn", "model"}
+        ) or any(
+            value and literal(value, name)
+            for value in (fields.get("seller"), fields.get("supplier"))
         ):
             return None, "Название категории содержит идентификатор изделия"
-        if any(c.isdigit() for c in name) or normalized_key(name) == normalized_key(fields["name"]):
+        features = source_features(name, {})
+        if normalized_key(name) == normalized_key(fields["name"]) and any(
+            key != "family" for key in features
+        ):
             return None, "Название описывает отдельное изделие"
         parent_id = UUID(proposal["parent_id"]) if proposal["parent_id"] else None
-        if parent_id is None and not (selected and selected.get("group_code")):
-            if not answer.get("purpose"):
-                return None, "Для новой предметной области недостаточно сведений о назначении"
         if parent_id:
             parent = self.assignable_path(parent_id, allow_parent=True)
-            if not parent or len(parent["path_ids"]) >= 4:
-                return None, "Превышена допустимая глубина или ветка недоступна"
+            if not parent:
+                return None, "Родительская ветка недоступна"
             if approved_category_exclusion(
                 fields["name"],
                 {
@@ -1326,19 +1399,45 @@ class CatalogSession:
         )
         siblings = self.all("categories", parent_id=parent_id)
         key = normalized_key(name)
+        lexemes = sa.func.strip(
+            sa.func.to_tsvector(sa.literal_column("'russian'"), categories.c.name)
+        )
+        proposed_lexemes = sa.func.strip(sa.func.to_tsvector(sa.literal_column("'russian'"), name))
+        semantic_ids = set(
+            self.connection.scalars(
+                sa.select(categories.c.id).where(
+                    categories.c.parent_id.is_not_distinct_from(parent_id),
+                    categories.c.is_active,
+                    lexemes == proposed_lexemes,
+                )
+            )
+        )
         for sibling in siblings:
-            if normalized_key(sibling["name"]) == key:
-                return self.assignable_path(sibling["id"]), "Подходящая категория уже существует"
-        alias = self.connection.scalar(
+            if normalized_key(sibling["name"]) == key or sibling["id"] in semantic_ids:
+                return (
+                    self.assignable_path(sibling["id"], allow_parent=allow_branch),
+                    "Подходящая категория уже существует",
+                )
+        aliases_found = self.connection.scalars(
             sa.select(aliases.c.category_id)
+            .join(categories, categories.c.id == aliases.c.category_id)
             .where(
                 aliases.c.status == "approved",
                 aliases.c.normalized_alias == key,
+                categories.c.parent_id.is_not_distinct_from(parent_id),
+                categories.c.is_active,
             )
-            .limit(1)
-        )
-        if alias:
-            return self.assignable_path(alias), "Найден утверждённый синоним категории"
+            .limit(2)
+        ).all()
+        if len(aliases_found) == 1:
+            return (
+                self.assignable_path(aliases_found[0], allow_parent=allow_branch),
+                "Найден утверждённый синоним категории",
+            )
+        if aliases_found:
+            return None, "Синоним совпадает с несколькими категориями"
+        if parent_id and len(parent["path_ids"]) >= 4:
+            return None, "Превышена допустимая глубина"
         origin_filter = categories.c.parent_id.is_not_distinct_from(parent_id)
         created = self.connection.scalar(
             sa.select(sa.func.count())
@@ -1495,18 +1594,20 @@ class CatalogSession:
             .where(
                 decisions.c.product_id == product_id,
                 decisions.c.method == "retrieval_vlm",
-                decisions.c.taxonomy_revision == self.taxonomy_revision(),
+                decisions.c.evidence["strategy"].astext == "answer_2_v2",
             )
             .order_by(decisions.c.created_at.desc(), decisions.c.id)
             .limit(1)
         )
         if after is not None:
             query = query.where(decisions.c.created_at >= after)
+        else:
+            query = query.where(decisions.c.taxonomy_revision == self.taxonomy_revision())
         row = self.connection.execute(query).mappings().first()
         if (
             row
             and row["status"] in {"needs_review", "no_suitable_category"}
-            and row["evidence"].get("identity_reusable")
+            and (after is not None or row["evidence"].get("identity_reusable"))
         ):
             return dict(row)
         return None

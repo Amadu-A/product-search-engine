@@ -11,9 +11,16 @@ def resolve_ksr(context: dict, reply: dict, fields: dict, answer: dict) -> dict 
     """Проверяет коды и отдельно оставляет группу при неподтверждённом исполнении."""
     if not context:
         return None
-    group = next((g for g in context["groups"] if g["code"] == reply.get("ksr_group_code")), None)
+    codes = reply.get("ksr", {})
+    group = next((g for g in context["groups"] if g["code"] == codes.get("group_code")), None)
     resource = next(
-        (r for r in context["resources"] if r["code"] == reply.get("ksr_resource_code")), None
+        (
+            r
+            for r in context["resources"]
+            if r["code"] == (codes.get("full_code") or codes.get("short_code"))
+            and (not codes.get("short_code") or codes["short_code"] == r["short_code"])
+        ),
+        None,
     )
     exact = bool(
         group
@@ -31,7 +38,7 @@ def resolve_ksr(context: dict, reply: dict, fields: dict, answer: dict) -> dict 
             if not group
             else "Группа установлена, точное исполнение ресурса не подтверждено"
             if not exact
-            else reply.get("reason", "")[:240]
+            else (codes.get("reason") or "Подтверждено исполнение ресурса")[:240]
         ),
     }
 

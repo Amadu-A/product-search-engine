@@ -20,6 +20,10 @@ from app.domain.product_identity import IDENTIFIERS, literal
 from app.settings import Settings
 
 
+class TransientInference(DependencyUnavailable):
+    """Отмечает сбой связи, для которого допустима общая повторная попытка."""
+
+
 class SharedInference:
     """Использует только логические shared-контракты; не запускает собственные модели."""
 
@@ -31,7 +35,6 @@ class SharedInference:
         for step, name in (
             (1, "product_understanding"),
             (2, "category_selection"),
-            (3, "hierarchical_selection"),
         ):
             self.prompts[step] = Path(f"docs/prompts/answer_{step}_{name}.txt").read_text(
                 encoding="utf-8"
@@ -91,7 +94,7 @@ class SharedInference:
     @contextmanager
     def budget(self):
         """Ограничивает все запросы завершения, включая повтор HTTP и исправление JSON."""
-        usage = {"vlm_requests": 0}
+        usage = {"vlm_requests": 0, "vlm_retry_used": False}
         token = self.usage.set(usage)
         try:
             yield usage
@@ -102,14 +105,16 @@ class SharedInference:
         """Считает только запросы VLM текущей позиции, отдельно от embedding."""
         usage = self.usage.get()
         if usage is not None:
-            if usage["vlm_requests"] >= self.settings.classification_vlm_budget:
+            if usage["vlm_requests"] >= min(3, self.settings.classification_vlm_budget):
                 raise DependencyUnavailable("Исчерпан бюджет VLM на позицию")
             usage["vlm_requests"] += 1
 
     def _request(self, url: str, payload: dict) -> dict:
         """Повторяет только timeout/429/5xx, ограниченно и без логирования payload."""
-        for attempt in range(self.settings.inference_retries + 1):
-            if url.endswith("/chat/completions"):
+        chat = url.endswith("/chat/completions")
+        retries = 0 if chat else self.settings.inference_retries
+        for attempt in range(retries + 1):
+            if chat:
                 self.consume_request()
             try:
                 response = self.client.post(url, json=payload)
@@ -118,13 +123,13 @@ class SharedInference:
                 response.raise_for_status()
                 return response.json()
             except (httpx.TransportError, httpx.TimeoutException) as error:
-                if attempt == self.settings.inference_retries:
+                if attempt == retries:
                     message = (
                         "Истёк таймаут shared inference"
                         if isinstance(error, httpx.TimeoutException)
                         else "shared inference временно недоступен"
                     )
-                    raise DependencyUnavailable(message) from error
+                    raise TransientInference(message) from error
                 time.sleep(min(2**attempt, 4))
             except (httpx.HTTPStatusError, ValueError) as error:
                 raise DependencyUnavailable("shared inference отклонил контракт запроса") from error
@@ -178,7 +183,12 @@ class SharedInference:
             ) from error
 
     def answer(self, step: int, values: dict) -> dict:
-        """Валидирует ответ, при технической ошибке запрашивает ровно одно исправление."""
+        """Применяет один общий запасной запрос для распознавания и классификации."""
+        with self.budget() if self.usage.get() is None else nullcontext():
+            return self._answer(step, values, self.usage.get())
+
+    def _answer(self, step: int, values: dict, usage: dict) -> dict:
+        """Сохраняет диагностику, включая исчерпание общей попытки на другом шаге."""
         metadata = self.provenance(step, values)
         prompt = self.render_prompt(step, values)
         attempts = []
@@ -188,14 +198,23 @@ class SharedInference:
                 answer = self.validate_answer(step, values, raw, finish)
             except InvalidModelOutput as error:
                 attempts.append(error.diagnostic())
-                if len(attempts) == 2 or self.mode == "mock":
+                if usage["vlm_retry_used"] or usage["vlm_requests"] >= 3 or self.mode == "mock":
                     error.attempts = attempts
                     raise
+                usage["vlm_retry_used"] = True
                 prompt += (
                     "\n\nПредыдущий ответ отклонён. Исправь следующую ошибку: "
                     + str(error)
                     + ". Верни только полный JSON согласно схеме и исходным ограничениям."
                 )
+            except TransientInference as error:
+                attempts.append(
+                    InvalidModelOutput(str(error), None, code="transport", step=step).diagnostic()
+                )
+                if usage["vlm_retry_used"] or not self.settings.inference_retries:
+                    error.attempts = attempts
+                    raise
+                usage["vlm_retry_used"] = True
             except DependencyUnavailable as error:
                 if attempts:
                     invalid = InvalidModelOutput(str(error), None, code="technical", step=step)
@@ -224,7 +243,9 @@ class SharedInference:
                 "model": self.settings.shared_vlm_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0,
-                "max_tokens": self.settings.inference_max_tokens,
+                "max_tokens": min(700, self.settings.inference_max_tokens)
+                if step == 2
+                else self.settings.inference_max_tokens,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {"name": f"answer_{step}", "schema": self.schemas[step]},
@@ -264,25 +285,11 @@ class SharedInference:
                 else ""
             )
             raise invalid("schema", f"Нарушена JSON Schema: {field}, {error.validator}{suffix}")
-        if step in {2, 3}:
-            identifiers = [answer["category_id"]] if answer["category_id"] is not None else []
-            identifiers += answer.get("compared_candidate_ids", [])
+        if step == 2:
             try:
-                for identifier in identifiers:
-                    UUID(identifier)
-            except ValueError as error:
-                raise invalid("uuid", "Неверный формат UUID категории") from error
-        if step == 3:
-            current = values["current_category_json"]
-            actions = {
-                "select_child": {c["category_id"] for c in values["child_categories_json"]},
-                "select_current": {current["category_id"]}
-                if current and current["is_assignable"]
-                else set(),
-                "no_match": {None},
-            }
-            if answer["category_id"] not in actions[answer["action"]]:
-                raise invalid("uuid", "UUID не разрешён для действия на этом уровне")
+                self.validate_selection(values, answer["decision"])
+            except ValueError as failure:
+                raise invalid("candidate", str(failure)) from failure
             return answer
         if step == 1:
             sources = {
@@ -326,24 +333,29 @@ class SharedInference:
                 answer[f"{kind}_candidate"] = (
                     identity["value"] if identity and identity["origin"] == "source" else None
                 )
-        else:
-            allowed = set(values["answer_1_json"]["evidence_ids"])
-            for attribute in values["answer_1_json"]["attributes"]:
-                allowed.update(attribute["evidence_ids"])
-            used = set(answer["supporting_evidence_ids"])
-            candidates = {str(c["category_id"]) for c in values["category_candidates_json"]}
-            if not set(identifiers) <= candidates:
-                raise invalid("uuid", "Категория вне candidate-set")
-            if (answer["status"] == "selected") != (
-                answer["category_id"] is not None and answer["selection_type"] != "none"
-            ) or (
-                answer["status"] != "selected"
-                and (answer["category_id"] is not None or answer["selection_type"] != "none")
-            ):
-                raise invalid("status", "Противоречивые status, category_id и selection_type")
         if not used <= allowed:
             raise invalid("evidence", "Недопустимые evidence IDs")
         return answer
+
+    @staticmethod
+    def validate_selection(values: dict, decision: dict) -> None:
+        """Различает доступные родители и назначаемые UUID в проверенном контексте."""
+        action = decision["action"]
+        if (action == "ksr_only") != bool(values["answer_1_json"].get("ksr_only")):
+            raise ValueError("Выбранное действие недоступно в этом режиме")
+        candidates = {str(row["category_id"]): row for row in values["category_candidates_json"]}
+        for field in ("category_id", "fallback_id", "parent_id", "suggested_id"):
+            identifier = decision.get(field)
+            if identifier is None:
+                continue
+            try:
+                key = str(UUID(identifier))
+            except ValueError as error:
+                raise ValueError("Некорректный UUID категории") from error
+            category = candidates.get(key)
+            if not category or (field != "parent_id" and not category.get("is_assignable", True)):
+                raise ValueError("UUID категории недоступен для указанного действия")
+            decision[field] = key
 
     def render_prompt(self, step: int, values: dict) -> str:
         """Подставляет только placeholders исходного шаблона, не интерпретируя их внутри данных."""
@@ -358,18 +370,21 @@ class SharedInference:
 
     def mock_answer(self, step: int, values: dict) -> dict:
         """Синтетическая детерминированная заглушка; результат всегда помечен MOCK."""
-        if step == 3:
-            return {"action": "no_match", "category_id": None, "reason": "MOCK: нет совпадения"}
         if step == 2:
-            candidates = values["category_candidates_json"]
-            selected = candidates[0]["category_id"] if candidates else None
+            selected = next(
+                (c for c in values["category_candidates_json"] if c.get("is_assignable", True)),
+                None,
+            )
+            if values["answer_1_json"].get("ksr_only"):
+                decision = {"action": "ksr_only"}
+            elif selected:
+                decision = {"action": "assign_existing", "category_id": selected["category_id"]}
+            else:
+                decision = {"action": "needs_review", "cause": "no_category", "suggested_id": None}
             return {
-                "status": "selected" if selected else "no_suitable_category",
-                "category_id": selected,
-                "selection_type": "broader" if selected else "none",
+                "decision": decision,
                 "reason": "MOCK: синтетический выбор",
-                "supporting_evidence_ids": values["answer_1_json"]["evidence_ids"],
-                "compared_candidate_ids": [c["category_id"] for c in candidates],
+                "ksr": {"group_code": None, "short_code": None, "full_code": None, "reason": None},
             }
         bundle = values["evidence_bundle_json"]
         fields = bundle["normalized_fields"]

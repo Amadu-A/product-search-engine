@@ -76,14 +76,20 @@ def test_exact_ksr_rejects_fabrication_and_conflicts():
     """Сохраняет валидную группу при неподтверждённом исполнении."""
     nodes, resources, _, _ = read_ksr(workbook())
     context = {"version_id": str(uuid4()), "groups": nodes[-4:-3], "resources": resources}
-    reply = {"ksr_group_code": nodes[3]["code"], "ksr_resource_code": resources[1]["code"]}
+    reply = {
+        "ksr": {
+            "group_code": nodes[3]["code"],
+            "short_code": resources[1]["short_code"],
+            "full_code": resources[1]["code"],
+        }
+    }
     fields = {"name": resources[1]["name"], "unit": "м"}
     assert resolve_ksr(context, reply, fields, {})["resource_code"] == resources[1]["code"]
     for candidate in ({"name": "Лоток кабельный 400×100×3000"}, {"unit": "шт"}):
         result = resolve_ksr(context, reply, {**fields, **candidate}, {})
         assert result["group_code"] == nodes[3]["code"] and result["resource_code"] is None
     assert (
-        resolve_ksr(context, {**reply, "ksr_group_code": "invented"}, fields, {})["status"]
+        resolve_ksr(context, {"ksr": {"group_code": "invented"}}, fields, {})["status"]
         == "not_found"
     )
 
@@ -122,7 +128,8 @@ def test_ksr_index_and_backfill_resume(catalog, tmp_path, monkeypatch):
         def answer(step, values):
             """Использует ровно один запрос выбора из нормативных кандидатов."""
             assert step == 2 and not values["category_candidates_json"]
-            return {**mock(step, values), "ksr_group_code": "20.2.07.05"}
+            reply = mock(step, values)
+            return {**reply, "ksr": {**reply["ksr"], "group_code": "20.2.07.05"}}
 
         monkeypatch.setattr(catalog.inference, "mock_answer", answer)
         catalog.process(job_id)

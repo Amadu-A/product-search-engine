@@ -63,9 +63,7 @@ class CatalogImport:
         self.store, self.parser, self.inference = store, parser, inference
         self.index, self.queue, self.settings = index, queue, settings
         self.ksr = ksr
-        self.classifier = CategoryClassifier(
-            store, index, inference, settings.taxonomy_max_depth, ksr
-        )
+        self.classifier = CategoryClassifier(store, index, inference, ksr)
 
     def upload(
         self,
@@ -536,7 +534,17 @@ class CatalogImport:
     def process_item(self, item: dict) -> None:
         """Ограничивает бюджет VLM для всего конвейера одной позиции."""
         with self.inference.budget() as usage:
-            self.process_with_budget(item, usage)
+            try:
+                self.process_with_budget(item, usage)
+            finally:
+                with self.store.transaction() as unit:
+                    unit.event(
+                        item["job_id"],
+                        "item.inference",
+                        "Завершена попытка обработки",
+                        item_id=item["id"],
+                        data={"vlm_requests": usage["vlm_requests"], "algorithm": "answer_2_v2"},
+                    )
 
     def process_with_budget(self, item: dict, usage: dict) -> None:
         """Сохраняет независимость установления идентичности и классификации."""
@@ -619,6 +627,16 @@ class CatalogImport:
             item, norm, product_id, fields, {"product_type": fields["name"]}, allow_hint=False
         ):
             return
+        if reclassify and product:
+            with self.store.record_lock(f"classification:{product['id']}"):
+                with self.store.transaction() as unit:
+                    after = unit.get("ingest_jobs", item["job_id"])["operation_started_at"]
+                    saved_decision = unit.reusable_product_classification(product["id"], after)
+                    if saved_decision:
+                        self.inherit_unresolved_category(unit, item, saved_decision)
+                        return
+                self.recognize_and_classify(item, norm, product, fields, usage)
+            return
         self.stage(item, "understanding")
         try:
             answer = self.understand(item, norm, usage, reclassify)
@@ -627,10 +645,6 @@ class CatalogImport:
             if answer is None:
                 raise
             usage["understanding_origin"] = "raw_name"
-        if reclassify and product:
-            with self.store.record_lock(f"classification:{product['id']}"):
-                self.classify_saved(item, norm, product, answer, usage)
-            return
         if (
             answer["status"] != "recognized"
             or answer["record_kind"] != "product_candidate"
@@ -649,7 +663,7 @@ class CatalogImport:
                     stage="after_understanding",
                     method="insufficient_product_evidence",
                     status="unresolved",
-                    evidence={"answer_1": answer},
+                    evidence={"understanding_id": usage.get("understanding_id")},
                 )
                 self.finish_item(unit, item, status)
             return
@@ -683,14 +697,24 @@ class CatalogImport:
                     stage="after_understanding",
                     method="existing_duplicate_candidates",
                     status="unresolved",
-                    evidence={"answer_1": answer, "identity": identity},
+                    evidence={
+                        "understanding_id": usage.get("understanding_id"),
+                        "identity": identity,
+                    },
                     candidate_product_ids=[entry["product_id"] for entry in identity["candidates"]],
                 )
                 self.finish_item(unit, item, "needs_review")
                 return
             reused = product is not None
             if product is None:
-                product = self.create_provisional(unit, item, fields, answer, profile)
+                product = self.create_provisional(
+                    unit,
+                    item,
+                    fields,
+                    answer,
+                    profile,
+                    understanding_id=usage.get("understanding_id"),
+                )
             else:
                 unit.remember_identity(product["id"], profile)
             unit.add(
@@ -701,12 +725,26 @@ class CatalogImport:
                 method=method if reused else "new_provisional_no_identity_merge",
                 status="confirmed" if reused else "candidate",
                 candidate_product_ids=[entry["product_id"] for entry in identity["candidates"]],
-                evidence={"answer_1": answer, "identity": identity},
+                evidence={"understanding_id": usage.get("understanding_id"), "identity": identity},
             )
             unit.update("ingest_job_items", item["id"], product_id=product["id"])
             unit.attach_offer(item["raw_record_id"], product["id"])
         with self.store.record_lock(f"classification:{product['id']}"):
             self.classify_saved(item, norm, product, answer, usage)
+
+    def recognize_and_classify(self, item, norm, product, fields, usage) -> None:
+        """Продолжает с сохранённого распознавания под блокировкой одного Product."""
+        if self.assign_existing(item, norm, product["id"], fields, {}, allow_hint=False):
+            return
+        self.stage(item, "understanding")
+        try:
+            answer = self.understand(item, norm, usage, saved=True)
+        except InvalidModelOutput:
+            answer = raw_type_understanding(fields)
+            if answer is None:
+                raise
+            usage["understanding_origin"] = "raw_name"
+        self.classify_saved(item, norm, product, answer, usage)
 
     def understand(self, item: dict, norm: dict, usage: dict, saved: bool = False) -> dict:
         """Повторно использует валидный answer_1 и хранит технические попытки отдельно."""
@@ -720,16 +758,10 @@ class CatalogImport:
         values = {"evidence_bundle_json": bundle}
         provenance = self.inference.provenance(1, values, resolve=False)
         with self.store.transaction() as unit:
-            if saved:
-                previous = [
-                    row
-                    for row in unit.all("product_understandings", normalized_record_id=norm["id"])
-                    if row["status"] == "recognized"
-                    and row["answer_json"]
-                    and row["model_revision"].startswith("mock") == (self.inference.mode == "mock")
-                ]
-                if previous:
-                    return max(previous, key=lambda row: row["created_at"])["answer_json"]
+            previous = unit.best_understanding(norm["id"], self.inference.mode == "mock")
+            if previous:
+                usage["understanding_id"] = str(previous["id"])
+                return previous["answer_json"]
         try:
             provenance = self.inference.provenance(1, values)
             with self.store.transaction() as unit:
@@ -738,7 +770,12 @@ class CatalogImport:
                 )
             reusable = {"recognized"} if saved else {"recognized", "insufficient_evidence"}
             if cached and cached[0]["status"] in reusable:
+                usage["understanding_id"] = str(cached[0]["id"])
                 return cached[0]["answer_json"]
+            if saved and cached and cached[0]["status"] == "insufficient_evidence":
+                provenance["input_sha256"] = fingerprint(
+                    [provenance["input_sha256"], "retry", str(cached[0]["id"])]
+                )
             result = self.inference.answer(1, values)
         except (InvalidModelOutput, DependencyUnavailable) as error:
             usage["answer_1_issues"] = getattr(error, "attempts", [])
@@ -767,7 +804,7 @@ class CatalogImport:
             raise
         usage["answer_1_issues"] = result.get("attempts", [])
         with self.store.transaction() as unit:
-            unit.save_understanding(norm["id"], provenance, result)
+            usage["understanding_id"] = str(unit.save_understanding(norm["id"], provenance, result))
             if usage["answer_1_issues"]:
                 unit.event(
                     item["job_id"],
@@ -810,7 +847,9 @@ class CatalogImport:
                 )
                 self.finish_item(unit, item, status, product_id=product_id)
             return
-        if self.assign_existing(item, norm, product_id, fields, answer):
+        if self.assign_existing(
+            item, norm, product_id, fields, answer, understanding_id=usage.get("understanding_id")
+        ):
             return
         if product_id:
             with self.store.transaction() as unit:
@@ -870,7 +909,7 @@ class CatalogImport:
                 or any(row[k] != chosen[k] for k in ("path_ids", "path_names", "review_status"))
             ):
                 result.reason = "Категория изменилась после выбора VLM"
-                result.unresolved = True
+                result.unresolved = result.technical_failure = True
                 row = None
             if row and approved_category_exclusion(
                 fields["name"],
@@ -884,15 +923,8 @@ class CatalogImport:
                 result.reason = "При записи обнаружено утверждённое исключение категории"
                 result.unresolved = True
                 row = None
-            if result.proposal and (
-                not chosen
-                or (
-                    row
-                    and result.selection_type == "broader"
-                    and result.proposal["parent_id"] == chosen["category_id"]
-                )
-            ):
-                created, note = unit.automatic_category(
+            if result.proposal:
+                created, note = unit.automatic_category_path(
                     result.proposal,
                     fields,
                     answer,
@@ -908,17 +940,25 @@ class CatalogImport:
                     level="info" if created else "warning",
                 )
                 if created:
-                    row = created
-                    result.selection_type = "exact"
+                    if not approved_category_exclusion(fields["name"], candidate_view(created)):
+                        row = created
+                        result.selection_type = "exact"
+                    else:
+                        note = "Утверждённое исключение найденной категории"
+                if not row:
+                    result.unresolved = True
+                    result.reason = note
+                result.evidence["proposal"] = {k: result.proposal[k] for k in ("parent_id", "path")}
+                result.evidence["proposal_outcome"] = note
             evidence = {
                 **result.evidence,
                 **usage,
-                "answer_1": answer,
                 "mode": self.inference.mode,
                 "strategy": result.strategy,
                 "reason": result.reason,
                 "model_logical_id": result.provenance.get("model_logical_id"),
                 "identity_reusable": not result.technical_failure,
+                "suggested_id": result.suggested_id,
             }
             provenance = {
                 "prompt_sha256": result.provenance.get("prompt_sha256"),
@@ -941,7 +981,9 @@ class CatalogImport:
             else:
                 self.save_unresolved(unit, item, product_id, answer, result, evidence, provenance)
 
-    def assign_existing(self, item, norm, product_id, fields, answer, *, allow_hint=True) -> bool:
+    def assign_existing(
+        self, item, norm, product_id, fields, answer, *, allow_hint=True, understanding_id=None
+    ) -> bool:
         """Принимает действующую связь товара или утверждённое соответствие из SQL."""
         with self.store.transaction() as unit:
             unit.freeze_taxonomy()
@@ -962,7 +1004,11 @@ class CatalogImport:
                     if not unit.assignable_path(decision["category_id"]):
                         continue
                     product_id = self.ensure_assignment_product(
-                        unit, item, product_id, decision["evidence"].get("answer_1")
+                        unit,
+                        item,
+                        product_id,
+                        decision["evidence"].get("answer_1"),
+                        decision["evidence"].get("understanding_id"),
                     )
                     linked = self.link_saved_assignment(unit, item, decision, product_id)
                     self.finish_item(
@@ -1013,7 +1059,8 @@ class CatalogImport:
                     hint[0],
                     product_id,
                     hint[1],
-                    evidence={"approved_sql_hint": True, "answer_1": explicit_type},
+                    evidence={"approved_sql_hint": True, "understanding_id": understanding_id},
+                    answer=explicit_type,
                 )
                 return True
         return False
@@ -1032,6 +1079,8 @@ class CatalogImport:
         fields: dict,
         answer: dict | None = None,
         profile: dict | None = None,
+        *,
+        understanding_id=None,
     ) -> dict:
         """Создаёт самостоятельный Product и сохраняет задание создания для отчёта."""
         if not fields.get("name"):
@@ -1043,14 +1092,14 @@ class CatalogImport:
             unit_code=fields.get("unit"),
             attributes={
                 "identity_fields": {k: fields.get(k) for k in ("unit", "quantity")},
-                "understanding": answer,
+                "understanding_id": understanding_id,
                 "created_in_job_id": str(item["job_id"]),
             },
         )
         unit.remember_identity(product["id"], profile or identity_profile(fields, answer))
         return product
 
-    def ensure_assignment_product(self, unit, item, product_id, answer=None):
+    def ensure_assignment_product(self, unit, item, product_id, answer=None, understanding_id=None):
         """Переиспользует связь той же нормализованной записи или создаёт свой Product."""
         if product_id:
             return product_id
@@ -1071,7 +1120,11 @@ class CatalogImport:
             ):
                 return candidate
         norm = unit.get("normalized_records", normalized_id)
-        product = self.create_provisional(unit, item, norm["attributes"]["fields"], answer)
+        if not answer and understanding_id:
+            answer = unit.get("product_understandings", understanding_id)["answer_json"]
+        product = self.create_provisional(
+            unit, item, norm["attributes"]["fields"], answer, understanding_id=understanding_id
+        )
         unit.add(
             "product_match_decisions",
             normalized_record_id=normalized_id,
@@ -1106,11 +1159,13 @@ class CatalogImport:
         selection_type="exact",
         evidence=None,
         provenance=None,
+        *,
+        answer=None,
     ) -> None:
         """Атомарно назначает категорию, завершает старые предложения и открытые задачи."""
         normalized_id = item["normalized_record_id"]
         product_id = self.ensure_assignment_product(
-            unit, item, product_id, (evidence or {}).get("answer_1")
+            unit, item, product_id, answer, (evidence or {}).get("understanding_id")
         )
         product = unit.get("products", product_id, lock=True)
         if product["category_id"] and unit.has_manual_product_category(product):
@@ -1174,7 +1229,7 @@ class CatalogImport:
         """Сохраняет причину и переиспользует открытую задачу при повторе."""
         normalized_id = item["normalized_record_id"]
         status = "needs_review" if result.unresolved else "no_suitable_category"
-        unit.add(
+        decision = unit.add(
             "classification_decisions",
             normalized_record_id=normalized_id,
             product_id=product_id,
@@ -1193,7 +1248,7 @@ class CatalogImport:
                 normalized_record_id=normalized_id,
                 product_id=product_id,
                 proposed_type=answer["product_type"],
-                evidence=evidence,
+                evidence={"classification_decision_id": str(decision["id"])},
             )
         if not unit.all(
             "review_tasks", normalized_record_id=normalized_id, kind=kind, status="open"
@@ -1203,7 +1258,7 @@ class CatalogImport:
                 normalized_record_id=normalized_id,
                 product_id=product_id,
                 kind=kind,
-                context={"reason": result.reason},
+                context={"classification_decision_id": str(decision["id"])},
             )
         if result.technical_failure:
             item = {**item, "issue_codes": [*item["issue_codes"], "classification_technical"]}
@@ -1241,9 +1296,11 @@ class CatalogImport:
             product_id=product_id,
             normalized_record_id=item["normalized_record_id"],
             method="existing_product",
-            evidence={**previous["evidence"], "inherited_decision_id": str(previous["id"])},
+            evidence={"inherited_decision_id": str(previous["id"])},
             **copied,
         )
+        if not previous["evidence"].get("identity_reusable"):
+            item = {**item, "issue_codes": [*item["issue_codes"], "classification_technical"]}
         self.finish_item(
             unit,
             item,
@@ -1399,9 +1456,9 @@ class CatalogImport:
         try:
             with self.store.transaction() as unit:
                 product = unit.get("products", product_id)
-            fields = {"name": product["canonical_name"], "unit": product["unit_code"]}
+                fields, saved_answer = unit.product_understanding(product)
             answer = (
-                product["attributes"].get("understanding")
+                saved_answer
                 or raw_type_understanding(fields)
                 or {
                     "product_type": product["product_type"],
@@ -1569,12 +1626,21 @@ class CatalogImport:
                 default=None,
             )
             evidence = latest["evidence"] if latest else {}
+            if inherited := evidence.get("inherited_decision_id"):
+                latest = unit.get("classification_decisions", inherited)
+                evidence = latest["evidence"]
             detail["classification_reason"] = evidence.get("reason")
+            detail["classification_proposal"] = evidence.get("proposal")
+            inference = unit.latest_item_inference(item["id"])
+            detail["vlm_requests"] = inference.get("vlm_requests", evidence.get("vlm_requests"))
+            detail["classification_algorithm"] = inference.get(
+                "algorithm", evidence.get("strategy")
+            )
             detail["suggested_categories"] = []
             if (
                 latest
-                and item["status"] == "needs_review"
-                and latest["status"] in {"needs_review", "proposed"}
+                and item["status"] in {"needs_review", "taxonomy_gap"}
+                and latest["status"] in {"needs_review", "proposed", "no_suitable_category"}
                 and (not detail["product"] or detail["product"]["status"] != "retired")
             ):
                 name = detail["normalized"]["attributes"]["fields"]["name"]
