@@ -106,6 +106,7 @@ x-runtime: &runtime
     - ./.tmp/taxonomy:/app/.tmp/taxonomy
     - ./.tmp/reports:/app/.tmp/reports
     - ./data/ksr:/app/data/ksr:ro
+    - ./data/sources:/app/data/sources
     - ./.tmp/uploads:/app/.tmp/uploads
   networks: [private, egress, shared]
   cap_drop: [ALL]

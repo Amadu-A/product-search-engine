@@ -69,12 +69,14 @@ class CatalogImport:
         settings,
         ksr=None,
         supplier: SupplierPageReader | None = None,
+        source_import=None,
     ):
         """Внедряет порты без создания соединений в domain/application."""
         self.store, self.parser, self.inference = store, parser, inference
         self.index, self.queue, self.settings = index, queue, settings
         self.ksr = ksr
         self.supplier = supplier
+        self.source_import = source_import
         self.classifier = CategoryClassifier(index, inference, ksr)
 
     def upload(
@@ -426,6 +428,9 @@ class CatalogImport:
             job = unit.get("ingest_jobs", job_id)
         if job["operation"] == "ksr":
             self.process_ksr(job["id"])
+            return
+        if job["operation"] == "source":
+            self.source_import.process(job["id"])
             return
         with self.store.transaction() as unit:
             self.source_status(unit, job_id, "running")

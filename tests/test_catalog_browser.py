@@ -436,6 +436,12 @@ def test_aggregator_navigation_and_layout(browser_workspace, tmp_path):
                 expect(page.locator("#all-categories")).to_contain_text("Силовые кабели")
             elif label == "История":
                 expect(page.locator("#history tr")).to_have_count(2)
+            elif label in {"Обновление", "Доверенные сайты"}:
+                expect(page.locator("#source-list")).to_contain_text("Сантехкомплект")
+                if label == "Обновление":
+                    expect(page.get_by_role("button", name="Скачать и разобрать")).to_be_enabled()
+                else:
+                    expect(page.get_by_role("button", name="Добавить источник")).to_be_enabled()
             else:
                 expect(page.locator("#planned-status")).to_contain_text("В разработке")
                 assert not page.locator("main button:enabled").count()

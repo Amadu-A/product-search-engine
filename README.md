@@ -24,7 +24,8 @@ VLM, поиском категорий в проектном Qdrant и ручн�
 `app/presentation/` — FastAPI, шаблон и отдельные CSS/JS; `app/workers/` — обработка
 заданий; `migrations/` — Alembic; `tests/` — регрессии и Playwright;
 `docs/contracts/`, `docs/prompts/`, `docs/embedding/` — проверяемые контракты.
-Все рабочие файлы/логи/кэши/скриншоты находятся в `.tmp/`.
+Логи, кэши и скриншоты находятся в `.tmp/`. Принятые Excel-прайсы хранятся
+в локальном `data/sources/`, исключённом из Git.
 
 В `.env` нужны `POSTGRES_PASSWORD` и для серверного live-режима
 `RABBITMQ_PASSWORD` отдельного пользователя проекта. Не копировать туда весь baseline
@@ -39,15 +40,12 @@ audit actor `operator_unverified` не выдаётся за проверенн�
 
 ```bash
 cd ~/projects/product-search-engine
-export HTTP_BIND_IP=192.168.55.3 HTTP_HOST_PORT=8092
-export APP_UID="$(id -u)" APP_GID="$(id -g)"
 bash scripts/up.sh
 ```
 
-Адрес и порт выше повторно проверены свободными на aistation 25.11.2026; перед первым
-deploy повторно сверить `ss -lnt`. По умолчанию UI привязан к loopback со случайным
-портом; `up.sh` выводит фактический адрес. На сервере с указанными override:
-`http://192.168.55.3:8092/admin/import` и `http://192.168.55.3:8092/docs`.
+Утверждённый рабочий адрес aistation — [http://192.168.55.3:8092/](http://192.168.55.3:8092/).
+Bind IP и порт заданы в `.env.example`. `up.sh` читает этот файл и выводит
+фактический адрес. Локальный режим `--mock` использует loopback и свободный порт.
 Запуск сохраняет volumes, пароли и категории, делает backup перед миграциями 0003 и 0004,
 проверяет project RabbitMQ user/vhost, миграции, индекс и HTTP readiness.
 Shared сервисы не перезапускаются; PostgreSQL и Qdrant не публикуются наружу.
@@ -55,8 +53,10 @@ Shared сервисы не перезапускаются; PostgreSQL и Qdrant 
 
 Боковое меню объединяет каталог `/`, импорт `/admin/import`, управление товарами
 `/admin/products`, категории `/admin/categories` и историю заданий `/admin/history`.
-Страницы «Обновление» `/update`, «Доверенные сайты» `/trusted-sites` и «Загрузка Excel»
-`/excel` показывают интерфейс будущих функций с отметкой «В разработке».
+«Доверенные сайты» `/trusted-sites` позволяют настроить и проверить поставщика.
+«Обновление» `/update` запускает получение и разбор его прайса с сохранением снимка.
+[Сантехкомплект, формат прайса и диагностика](docs/stage-05-1-santech.md).
+«Загрузка Excel» `/excel` предназначена для будущего заполнения спецификаций.
 Нагрузочный прогон на 25 000 синтетических строк запускается командой
 `bash scripts/test.sh --catalog-load`.
 

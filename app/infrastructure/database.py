@@ -213,7 +213,7 @@ def check_database(engine: Engine) -> dict:
         revision = connection.execute(
             sa.text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-        if revision != "0009_supplier_enrichment":
+        if revision != "0010_source_catalogs":
             raise TaxonomyError("Версия schema не соответствует приложению")
         count = connection.execute(sa.select(sa.func.count()).select_from(categories)).scalar_one()
     return {"status": "ready", "revision": revision, "categories": count}

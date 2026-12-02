@@ -22,3 +22,17 @@
 .planned__instructions li + li { margin-top: 5px; }
 
 @media (max-width: 760px) { .planned__grid { grid-template-columns: minmax(0, 1fr); } }
+
+.source-form { display: grid; gap: 10px; }
+.source-form label:not(.source-form__checkbox) { display: grid; gap: 4px; }
+.source-form__checkbox { display: flex; align-items: center; gap: 8px; }
+.source-form__checkbox input { width: auto; }
+.source-form .toolbar { justify-content: flex-end; }
+#source-fields div { padding: 4px 0 8px; border-bottom: 1px solid var(--line); }
+#source-fields dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+#source-progress { display: block; width: 100%; accent-color: var(--teal); }
+.source-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+.source-stats div { padding: 9px; border-radius: 6px; background: var(--table-head); }
+.source-stats dd { margin: 3px 0 0; font-size: 1.2rem; font-weight: 700; }
+.source-events { padding-inline-start: 22px; }
+.source-events li { padding-block: 5px; overflow-wrap: anywhere; }

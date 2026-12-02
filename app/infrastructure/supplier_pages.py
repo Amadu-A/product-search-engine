@@ -399,12 +399,22 @@ class SupplierPages:
         *,
         html_only: bool,
         delay=0,
+        allowed_types=None,
+        output=None,
     ) -> tuple[bytes, str | None]:
         """Ограничивает каждый запрос и возвращает переход для отдельной проверки."""
         time.sleep(max(0, max(self.interval, delay) - (time.monotonic() - self.last_request)))
         client.cookies.clear()
         try:
-            return self._request(client, url, address, limit, html_only=html_only)
+            return self._request(
+                client,
+                url,
+                address,
+                limit,
+                html_only=html_only,
+                allowed_types=allowed_types,
+                output=output,
+            )
         finally:
             self.last_request = time.monotonic()
 
@@ -416,6 +426,8 @@ class SupplierPages:
         limit: int,
         *,
         html_only: bool,
+        allowed_types=None,
+        output=None,
     ) -> tuple[bytes, str | None]:
         """Читает ответ с закреплённым IP, исходным Host и проверяемым именем TLS."""
         deadline = time.monotonic() + self.timeout
@@ -437,17 +449,24 @@ class SupplierPages:
                 return b"", target
             response.raise_for_status()
             mime = response.headers.get("content-type", "").split(";", 1)[0].lower()
-            allowed = {"text/html", "application/xhtml+xml"} if html_only else {"text/plain"}
+            allowed = allowed_types or (
+                {"text/html", "application/xhtml+xml"} if html_only else {"text/plain"}
+            )
             if (
                 mime not in allowed
                 or response.headers.get("content-encoding", "identity") != "identity"
             ):
                 raise ValueError("Неподдерживаемый тип ответа поставщика")
             data = bytearray()
+            size = 0
             for block in response.iter_bytes(chunk_size=16384):
-                if len(data) + len(block) > limit or time.monotonic() > deadline:
-                    raise ValueError("Превышен лимит чтения страницы поставщика")
-                data.extend(block)
+                size += len(block)
+                if size > limit or time.monotonic() > deadline:
+                    raise ValueError("Превышен лимит чтения ответа поставщика")
+                if output is None:
+                    data.extend(block)
+                else:
+                    output.write(block)
             return bytes(data), None
 
     def _address(self, url: httpx.URL) -> str:
@@ -476,46 +495,50 @@ class SupplierPages:
             address = self._address(url)
         raise UnsafeSupplierAddress("Лимит перенаправлений robots.txt исчерпан")
 
-    def fetch(self, url: str) -> dict:
-        """Загружает страницу, проверяя DNS, TLS и robots.txt на каждом допустимом переходе."""
+    def read_public(
+        self, url: str, *, allowed_types=None, output=None, limit=None
+    ) -> tuple[bytes, str]:
+        """Читает публичный HTTPS-документ в память или поток с общей проверкой robots и DNS."""
         current = supplier_url(url)
         if current is None:
-            return {"status": "blocked", "reason": "Недопустимый HTTPS-адрес поставщика"}
+            raise UnsafeSupplierAddress("Недопустимый HTTPS-адрес поставщика")
+        with (
+            self.lock,
+            httpx.Client(
+                timeout=self.timeout,
+                trust_env=False,
+                transport=self.transport,
+                follow_redirects=False,
+                limits=httpx.Limits(max_keepalive_connections=0),
+            ) as client,
+        ):
+            for _ in range(MAX_REDIRECTS + 1):
+                page = httpx.URL(current)
+                address = self._address(page)
+                permitted, delay = self._robots(client, page, address)
+                if not permitted:
+                    raise UnsafeSupplierAddress("robots.txt запрещает загрузку")
+                if delay > 10:
+                    raise UnsafeSupplierAddress("Задержка robots.txt превышает лимит")
+                body, target = self._read(
+                    client,
+                    page,
+                    address,
+                    limit or self.max_bytes,
+                    html_only=True,
+                    delay=delay,
+                    allowed_types=allowed_types,
+                    output=output,
+                )
+                if not target:
+                    return body, current
+                current = target
+        raise UnsafeSupplierAddress("Лимит перенаправлений страницы исчерпан")
+
+    def fetch(self, url: str) -> dict:
+        """Извлекает характеристики карточки через общий защищённый HTTP-клиент."""
         try:
-            with (
-                self.lock,
-                httpx.Client(
-                    timeout=self.timeout,
-                    trust_env=False,
-                    transport=self.transport,
-                    follow_redirects=False,
-                    limits=httpx.Limits(max_keepalive_connections=0),
-                ) as client,
-            ):
-                for _ in range(MAX_REDIRECTS + 1):
-                    page = httpx.URL(current)
-                    address = self._address(page)
-                    permitted, delay = self._robots(client, page, address)
-                    if not permitted:
-                        return {"status": "blocked", "reason": "robots.txt запрещает загрузку"}
-                    if delay > 10:
-                        return {
-                            "status": "blocked",
-                            "reason": "Задержка robots.txt превышает лимит",
-                        }
-                    body, target = self._read(
-                        client,
-                        page,
-                        address,
-                        self.max_bytes,
-                        html_only=True,
-                        delay=delay,
-                    )
-                    if not target:
-                        break
-                    current = target
-                else:
-                    raise UnsafeSupplierAddress("Лимит перенаправлений страницы исчерпан")
+            body, current = self.read_public(url)
             result = parse_page(body, current)
             return {
                 **result,

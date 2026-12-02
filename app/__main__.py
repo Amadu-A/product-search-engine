@@ -88,6 +88,9 @@ def parser() -> argparse.ArgumentParser:
     ksr_import = commands.add_parser("ksr-import", help="Проверка и импорт справочника КСР")
     ksr_import.add_argument("--input", type=Path, required=True)
     ksr_import.add_argument("--apply", action="store_true")
+    source_parse = commands.add_parser("source-parse", help="Проверка локального прайса поставщика")
+    source_parse.add_argument("--input", type=Path, required=True)
+    source_parse.add_argument("--adapter", default="santech")
     ksr_index = commands.add_parser("ksr-index", help="Индексация и публикация версии КСР")
     ksr_index.add_argument("--sha256", required=True)
     ksr_backfill = commands.add_parser(
@@ -160,6 +163,7 @@ def dispatch(args: argparse.Namespace, settings: Settings) -> dict:
         "import-report",
         "reclassify",
         "ksr-import",
+        "source-parse",
         "ksr-index",
         "ksr-backfill",
         "merge-products",

@@ -1,0 +1,82 @@
+{# app/presentation/templates/sources.html #}
+{% extends "base.html" %}
+{% block scripts %}<script type="module" src="/static/js/sources.js"></script>{% endblock %}
+{% block content %}
+<header class="page-heading"><h1>{{ title }}</h1></header>
+{% if page == "trusted" %}
+<p class="muted">Источники номенклатуры, цен и наличия.</p>
+{% else %}
+<p class="status-message status-message--warning" id="planned-status">
+  Здесь можно скачать и разобрать прайс. Товары и цены основного каталога сохраняются без изменений.
+</p>
+{% endif %}
+<p class="notice" id="notice" role="status" aria-live="polite"></p>
+<section class="panel record-panel">
+  {% if page == "trusted" %}
+  <div class="section-heading">
+    <h2>Источники</h2>
+    <button type="button" class="button--primary" id="source-add" disabled>Добавить источник</button>
+  </div>
+  {% else %}
+  <div class="toolbar">
+    <label>Источник <select id="source-select" disabled><option value="">Выберите источник</option></select></label>
+    <button type="button" class="button--primary" id="source-start" disabled>Скачать и разобрать</button>
+    <button type="button" id="source-stop" disabled>Остановить</button>
+  </div>
+  {% endif %}
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Список источников">
+    <table class="record-table">
+      <thead><tr><th scope="col">Сайт</th><th scope="col">Тип источника</th><th scope="col">Статус</th><th scope="col">Дата прайса</th><th scope="col">Товарных строк</th><th scope="col">Уникальных ЕНС</th></tr></thead>
+      <tbody id="source-list"></tbody>
+    </table>
+  </div>
+</section>
+{% if page == "trusted" %}
+<section class="panel record-panel" id="source-details" hidden>
+  <div class="section-heading">
+    <h2 id="source-title">Подключение</h2>
+    <div class="toolbar">
+      <button type="button" id="source-edit">Редактировать</button>
+      <button type="button" class="button--primary" id="source-check">Проверить подключение</button>
+    </div>
+  </div>
+  <dl class="planned__grid" id="source-fields"></dl>
+  <a class="button" id="source-update" href="/update">Перейти к обновлению</a>
+</section>
+{% else %}
+<section class="panel record-panel" id="source-details" hidden>
+  <div class="section-heading">
+    <h2>Результаты разбора</h2>
+    <p class="muted" id="source-file"></p>
+  </div>
+  <p id="source-progress-label"></p>
+  <progress id="source-progress" max="4" value="0" aria-labelledby="source-progress-label"></progress>
+  <dl class="source-stats" id="source-stats"></dl>
+  <div class="section-heading">
+    <h3>События</h3><a id="source-report" href="#" hidden>Отчёт JSON</a>
+  </div>
+  <ol class="source-events" id="source-events"></ol>
+</section>
+{% endif %}
+{% endblock %}
+{% block dialogs %}
+{% if page == "trusted" %}
+<dialog id="source-dialog" aria-labelledby="source-form-title">
+  <h2 id="source-form-title">Добавить источник</h2>
+  <form id="source-form" class="source-form">
+    <label>Название<input name="name" required maxlength="160"></label>
+    <label>Адрес сайта<input name="base_url" type="url" placeholder="https://" required maxlength="2000"></label>
+    <label>Страница публикации прайса<input name="publication_url" type="url" placeholder="https://" required maxlength="2000"></label>
+    <label>Тип источника<select name="kind"><option value="price_file">Excel-прайс</option></select></label>
+    <label>Адаптер получения и парсинга<select name="adapter_key" required></select></label>
+    <label class="source-form__checkbox"><input type="checkbox" name="enabled" checked> Источник активен</label>
+    <p id="source-form-status" role="status" aria-live="polite"></p>
+    <div class="toolbar">
+      <button type="button" id="source-close">Отмена</button>
+      <button type="button" id="source-draft-check">Проверить подключение</button>
+      <button type="submit" class="button--primary">Сохранить</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+{% endblock %}

@@ -39,6 +39,7 @@ from app.presentation.dto import (
     ProductsPage,
     TreeNodeView,
 )
+from app.presentation.sources import source_routes
 
 
 def source_url(value: str | None) -> str | None:
@@ -144,6 +145,7 @@ def create_app(service=None) -> FastAPI:
         description="Импорт и ручная классификация. Входные цены — исторические наблюдения.",
     )
     app.state.catalog = service
+    app.include_router(source_routes(service.source_import))
     app.mount("/static", StaticFiles(directory="app/presentation/static"), name="static")
     templates = Jinja2Templates(directory="app/presentation/templates")
 
@@ -240,14 +242,16 @@ def create_app(service=None) -> FastAPI:
     @app.get("/trusted-sites", response_class=HTMLResponse, include_in_schema=False)
     @app.get("/excel", response_class=HTMLResponse, include_in_schema=False)
     def planned_page(request: Request):
-        """Показывает интерфейсы будущих операций с явно недоступными действиями."""
+        """Показывает управление прайсами и экран будущего заполнения Excel."""
         page, title = {
             "/update": ("update", "Обновление данных"),
             "/trusted-sites": ("trusted", "Доверенные сайты"),
             "/excel": ("excel", "Заполнение цен по спецификациям"),
         }[request.url.path]
         return templates.TemplateResponse(
-            request=request, name="planned.html", context={"page": page, "title": title}
+            request=request,
+            name="planned.html" if page == "excel" else "sources.html",
+            context={"page": page, "title": title},
         )
 
     @app.get("/health/live")
@@ -277,7 +281,11 @@ def create_app(service=None) -> FastAPI:
         """Возвращает историю заданий для восстановления после F5."""
         with service.store.transaction() as unit:
             return json_value(
-                sorted(unit.all("ingest_jobs"), key=lambda j: j["created_at"], reverse=True)[:100]
+                sorted(
+                    (job for job in unit.all("ingest_jobs") if job["operation"] != "source"),
+                    key=lambda j: j["created_at"],
+                    reverse=True,
+                )[:100]
             )
 
     @app.post("/api/v1/import-jobs", status_code=201, response_model=PreviewView)

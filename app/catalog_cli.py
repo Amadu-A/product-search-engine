@@ -22,6 +22,15 @@ def dispatch_catalog(args, settings) -> dict:
         from app.workers.catalog import run
 
         return run(settings, once=args.once)
+    if args.command == "source-parse":
+        from app.application.source_import import parse_local
+        from app.infrastructure.sources.registry import source_adapters
+        from app.infrastructure.supplier_pages import SupplierPages
+
+        adapter = source_adapters(SupplierPages(settings), settings).get(args.adapter)
+        if adapter is None:
+            raise CatalogError("Неизвестный адаптер прайса")
+        return parse_local(args.input, adapter)
     if args.command == "import-file" and not args.apply:
         from app.infrastructure.catalog_formats import CatalogFileParser
 

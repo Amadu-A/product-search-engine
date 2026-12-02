@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p .tmp/{taxonomy,reports,logs,temp,coverage,browser,pycache,uploads,backups}
+mkdir -p data/sources
 export APP_UID="${APP_UID:-$(id -u)}"
 export APP_GID="${APP_GID:-$(id -g)}"
 export VCS_REF="$(git rev-parse HEAD)"
@@ -15,6 +16,8 @@ fi
 mock=false
 if [[ "${1:-}" == '--mock' ]]; then
     mock=true
+    export HTTP_BIND_IP="${HTTP_BIND_IP:-127.0.0.1}"
+    export HTTP_HOST_PORT="${HTTP_HOST_PORT:-0}"
     dc+=(-f compose.yaml -f compose.dev.yaml)
 elif [[ $# -gt 0 ]]; then
     echo 'Поддерживается только bash scripts/up.sh [--mock]' >&2; exit 1
