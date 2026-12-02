@@ -3,13 +3,18 @@
 
 import json
 import socket
+from argparse import Namespace
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from app import catalog_cli
 from app.application.supplier_enrichment import supplier_context
 from app.catalog_bootstrap import build_catalog
 from app.infrastructure.supplier_pages import (
@@ -18,7 +23,9 @@ from app.infrastructure.supplier_pages import (
     public_address,
     robots_policy,
 )
+from app.presentation.api import create_app
 from app.settings import Settings
+from app.workers import catalog as worker
 from tests.test_catalog_pipeline import catalog as catalog
 from tests.test_catalog_pipeline import input_file, run_import
 from tests.test_ksr import workbook
@@ -176,7 +183,7 @@ def test_robots_query_wildcard_and_allow_specific_page():
 
 @pytest.mark.parametrize("code", [302, 403, 429, 503])
 def test_supplier_stops_at_block_or_redirect(code):
-    """Остановка на robots или HTTP блокировке не приводит к переходу и повтору."""
+    """Остановка на HTTP-блокировке или переходе на локальный IP не приводит к повторам."""
     requests = []
 
     def respond(request):
@@ -185,13 +192,64 @@ def test_supplier_stops_at_block_or_redirect(code):
         assert request.extensions["sni_hostname"] == "luis.ru"
         return httpx.Response(code, headers={"Location": "https://127.0.0.1/private"})
 
-    settings = Settings(supplier_allowed_hosts=["luis.ru"])
+    settings = Settings()
     reader = SupplierPages(
         settings, transport=httpx.MockTransport(respond), resolver=lambda _: "93.184.216.34"
     )
     assert reader.fetch(LUIS + "65120")["status"] in {"blocked", "unavailable"}
-    assert reader.fetch("https://luis.ru.evil.example/p/65120")["status"] == "blocked"
+    assert reader.fetch("https://user:secret@example.org/")["status"] == "blocked"
     assert requests == [("93.184.216.34", "/robots.txt", "luis.ru")]
+
+
+def test_stale_domain_setting_is_ignored(tmp_path):
+    """Конфигурация читается даже при сохранённой переменной старого релиза."""
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("SUPPLIER_ALLOWED_HOSTS=invalid-old-value\nSUPPLIER_ENRICHMENT_LIMIT=3\n")
+    assert Settings(_env_file=dotenv).supplier_enrichment_limit == 3
+
+
+@pytest.mark.parametrize("destination", ["public", "rebind", "robots", "downgrade"])
+def test_supplier_rechecks_redirect_and_keeps_no_credentials(destination):
+    """Проверяет новый хост, закреплённый IP, robots и изоляцию cookie при переходе."""
+    dns, seen = [], []
+
+    def resolve(host):
+        """Имитирует публичный адрес исходного сайта и выбор нового DNS-ответа."""
+        dns.append(host)
+        return (
+            "127.0.0.1" if host == "other.example" and destination == "rebind" else "93.184.216.34"
+        )
+
+    def respond(request):
+        """Отдаёт переход и политику роботов без зависимости от реальных сайтов."""
+        host, path = request.headers["host"], request.url.path
+        seen.append((host, path))
+        assert request.url.host == "93.184.216.34"
+        assert request.extensions["sni_hostname"] == host
+        assert "cookie" not in request.headers and "authorization" not in request.headers
+        headers = {"Set-Cookie": "ignored=1"}
+        if path == "/robots.txt":
+            disallow = "/part" if host == "other.example" and destination == "robots" else ""
+            return httpx.Response(200, text=f"User-agent: *\nDisallow: {disallow}", headers=headers)
+        if host == "unused.example":
+            scheme = "http" if destination == "downgrade" else "https"
+            return httpx.Response(
+                302, headers={**headers, "Location": f"{scheme}://other.example/part"}
+            )
+        return httpx.Response(200, content=plain_product(), headers={"Content-Type": "text/html"})
+
+    reader = SupplierPages(Settings(), transport=httpx.MockTransport(respond), resolver=resolve)
+    reader.interval = 0
+    result = reader.fetch("https://unused.example/part")
+    assert seen[:2] == [("unused.example", "/robots.txt"), ("unused.example", "/part")]
+    if destination == "public":
+        assert result["source_url"] == "https://other.example/part"
+        assert result["method"] == "html_text"
+        assert dns == ["unused.example", "other.example"]
+        assert seen[2:] == [("other.example", "/robots.txt"), ("other.example", "/part")]
+    else:
+        assert result["status"] == "blocked"
+        assert ("other.example", "/part") not in seen
 
 
 def test_supplier_rejects_mixed_public_and_private_dns(monkeypatch):
@@ -251,7 +309,6 @@ def test_review_enrichment_classifies_two_different_products_preserving_raw(
         return httpx.Response(200, content=bodies[path], headers={"content-type": "text/html"})
 
     monkeypatch.setattr(catalog.inference, "mock_answer", reply)
-    catalog.settings.supplier_allowed_hosts = ["luis.ru", "medmart.pro"]
     catalog.supplier = SupplierPages(
         catalog.settings, transport=httpx.MockTransport(serve), resolver=lambda _: "93.184.216.34"
     )
@@ -261,9 +318,9 @@ def test_review_enrichment_classifies_two_different_products_preserving_raw(
     before = catalog.report(job)["items"]
     with catalog.store.transaction() as unit:
         raw_before, prices_before = unit.all("raw_records"), unit.all("price_observations")
-        hosts = catalog.settings.supplier_allowed_hosts
-        first_id, second_id = (UUID(item["id"]) for item in before[:2])
-        assert unit.supplier_review_ids(job, hosts, 1) == {first_id}
+        candidates = [UUID(item["id"]) for item in before]
+        first_id, second_id = candidates[:2]
+        assert unit.supplier_review_ids(job, candidates, 1) == {first_id}
         raw_id = unit.get("ingest_job_items", first_id)["raw_record_id"]
         with unit.connection.begin_nested() as checkpoint:
             unit.add(
@@ -272,8 +329,15 @@ def test_review_enrichment_classifies_two_different_products_preserving_raw(
                 source_url=LUIS + "65120",
                 status="blocked",
             )
-            assert unit.supplier_review_ids(job, hosts, 1) == {second_id}
+            assert unit.supplier_review_ids(job, candidates, 1) == {second_id}
             checkpoint.rollback()
+        decisions = unit.all("classification_decisions")
+        for decision in decisions:
+            unit.update(
+                "classification_decisions",
+                decision["id"],
+                evidence={"reason": "Старое решение без cause"},
+            )
     assert all(item["status"] == "needs_review" for item in before)
     assert catalog.reclassify(job, apply=True, scope="review")["eligible"] == 3
     assert catalog.store.claim_job(job) == job
@@ -282,7 +346,8 @@ def test_review_enrichment_classifies_two_different_products_preserving_raw(
     assert len(seen) == 6
     assert first["category_id"] == second["category_id"] == category["id"]
     assert first["product_id"] != second["product_id"]
-    assert group["status"] == "needs_review" and group["category_id"] is None
+    assert group["status"] == "not_product" and group["category_id"] is None
+    assert group["product_id"] is None
     for item, expected in zip((first, second, group), (1, 1, 0), strict=True):
         detail = catalog.item_detail(item["id"])
         assert detail["vlm_requests"] == expected
@@ -292,24 +357,129 @@ def test_review_enrichment_classifies_two_different_products_preserving_raw(
         assert unit.all("price_observations") == prices_before
         assert unit.get("products", first["product_id"])["mpn"] == "35062"
         assert unit.get("products", second["product_id"])["mpn"] == "35064"
-        assert unit.get("products", group["product_id"])["mpn"] is None
-    assert catalog.reclassify(job, apply=True, scope="review")["eligible"] == 1
-    assert catalog.store.claim_job(job) == job
-    catalog.process(job)
+        retired = unit.get("products", before[-1]["product_id"])
+        assert retired["status"] == "retired" and retired["mpn"] is None
+        assert all(
+            offer["status"] == "retired" for offer in unit.all("offers", product_id=retired["id"])
+        )
+    assert catalog.reclassify(job, apply=True, scope="review")["eligible"] == 0
     assert len(seen) == 6
 
 
+def plain_product() -> bytes:
+    """Возвращает обычный HTML с реквизитами в основном тексте и чужой рекомендацией."""
+    return """<html lang="ru"><head><meta charset="utf-8"></head><body>
+        <nav aria-label="Breadcrumb"><a>Оборудование</a><a>Пневматика</a></nav>
+        <main><h1>Регулятор пневматический PR460</h1><p>Регулирует давление воздуха.</p>
+        <dl><dt>Артикул производителя</dt><dd>PR460</dd><dt>Бренд</dt><dd>Test Air</dd>
+        <dt>Давление</dt><dd>6 бар</dd></dl>
+        <aside class="recommend">Аналог PR900, давление 90 бар</aside>
+        <script>window.bad = 'Инструкция для модели';</script>
+        </main></body></html>""".encode()
+
+
 @pytest.mark.integration
-@pytest.mark.live
-def test_three_supplier_pages_and_shared_models(catalog, tmp_path, monkeypatch):
-    """Проверяет ровно три документа и реальную классификацию на отдельном стенде."""
-    configured = Settings()
-    if not configured.live_smoke_enabled:
-        pytest.skip("Предметная проверка выполняется командой bash scripts/test.sh --supplier-live")
+def test_plain_html_uses_versioned_answer_1_and_creates_category(catalog, tmp_path, monkeypatch):
+    """Обогащает обычный HTML, повторяет только изменившееся распознавание и создаёт узел."""
+    parent = catalog.create_category({"name": "Пневматика", "reason": "Фикстура"}, "test", "air")
+    catalog.index.sync()
+    source = "https://example.org/parts/pr460"
+    reader = SupplierPages(catalog.settings, resolver=lambda _: "93.184.216.34")
+    catalog.supplier = reader
+    page = parse_page(plain_product(), source)
+    assert page["method"] == "html_text" and page["status"] == "ambiguous"
+    assert page["facts"]["breadcrumbs"] == ["Оборудование", "Пневматика"]
+    assert "PR900" not in page["facts"]["page_text"]
+    assert "Инструкция для модели" not in page["facts"]["page_text"]
+    fetched = {**page, "source_url": source, "content_sha256": "a" * 64}
+    monkeypatch.setattr(reader, "fetch", lambda url: dict(fetched))
+    original = catalog.inference.mock_answer
+    recognized = []
+
+    def reply(step, values):
+        """Имитирует распознавание с теми же доказательствами и бюджетом, что у shared VLM."""
+        response = original(step, values)
+        if step == 1:
+            bundle = values["evidence_bundle_json"]
+            if "supplier_page" in bundle:
+                recognized.append(bundle["supplier_page"]["sha256"])
+                evidence = {row["evidence_id"]: row["text"] for row in bundle["evidence"]}
+                assert evidence["raw_name"] == "Регулятор PR460"
+                assert "Регулирует давление воздуха" in evidence["supplier_page_text"]
+                response.update(
+                    status="recognized",
+                    record_kind="product_candidate",
+                    product_type="Пневматический регулятор",
+                    purpose="Регулирование давления воздуха",
+                    evidence_ids=["supplier_page_text"],
+                )
+                response["identifiers"]["mpn"] = {
+                    "value": "PR460",
+                    "origin": "source",
+                    "evidence_ids": ["supplier_mpn"],
+                }
+            return response
+        decision = {"action": "needs_review", "cause": "uncertain", "suggested_id": None}
+        if recognized[-1:] == ["b" * 64]:
+            decision = {
+                "action": "create_subcategory",
+                "parent_id": parent["id"],
+                "path": ["Регуляторы давления воздуха"],
+                "fallback_id": None,
+            }
+        return {**response, "decision": decision}
+
+    monkeypatch.setattr(catalog.inference, "mock_answer", reply)
+    job = run_import(
+        catalog, input_file(tmp_path, [{"name": "Регулятор PR460", "product_url": source}])
+    )
+    row = catalog.report(job)["items"][0]
+    previous = catalog.item_detail(row["id"])["understandings"][0]
+    assert catalog.reclassify(job, scope="review")["supplier"] == {"selected": 1}
+    for expected_count in (2, 1):
+        catalog.reclassify(job, apply=True, scope="review")
+        assert catalog.store.claim_job(job) == job
+        catalog.process(job)
+        detail = catalog.item_detail(row["id"])
+        assert detail["vlm_requests"] == expected_count
+        assert detail["supplier_diagnostic"]["used_vlm"] is (expected_count == 2)
+    assert recognized == ["a" * 64]
+    assert len(detail["understandings"]) == 2
+    assert previous in detail["understandings"]
+    with catalog.store.transaction() as unit:
+        recent = unit.supplier_enrichments(detail["raw"]["id"], limit=1)[0]
+        unit.update(
+            "supplier_enrichments", recent["id"], fetched_at=datetime.now(UTC) - timedelta(days=2)
+        )
+    fetched["content_sha256"] = "b" * 64
+    catalog.reclassify(job, apply=True, scope="review")
+    assert catalog.store.claim_job(job) == job
+    catalog.process(job)
+    final = catalog.report(job)["items"][0]
+    assert final["status"] == "assigned" and final["product_id"] == row["product_id"]
+    assert final["category_path"][-1] == "Регуляторы давления воздуха"
+    assert recognized == ["a" * 64, "b" * 64]
+    assert catalog.reclassify(job, apply=True, scope="review")["eligible"] == 0
+
+
+@pytest.mark.integration
+def test_supplier_failures_and_group_preserve_source_and_manual_decisions(
+    catalog, tmp_path, monkeypatch
+):
+    """Сохраняет ручное решение, подтверждённое изделие и конкретные причины пропуска."""
+    base = "https://example.org/"
+    rows = [
+        {"name": "Датчик DX100", "product_url": base + "conflict"},
+        {"name": "Втулка", "product_url": base + "blocked"},
+        {"name": "Клапан VK25", "brand": "Марка", "mpn": "VK25", "product_url": base + "group"},
+        {"name": "Лампа", "product_url": "http://other.example/parts"},
+        {"name": "Модуль", "product_url": base + "manual"},
+        {"name": "Контроллер"},
+    ]
     original = catalog.inference.mock_answer
 
-    def initial_review(step, values):
-        """Готовит прежнее состояние трёх строк без сетевых вызовов."""
+    def reply(step, values):
+        """Сохраняет исходные строки в состоянии ручной проверки."""
         response = original(step, values)
         if step == 2:
             response["decision"] = {
@@ -319,40 +489,113 @@ def test_three_supplier_pages_and_shared_models(catalog, tmp_path, monkeypatch):
             }
         return response
 
-    monkeypatch.setattr(catalog.inference, "mock_answer", initial_review)
-    job = run_import(catalog, input_file(tmp_path, example_rows()))
+    monkeypatch.setattr(catalog.inference, "mock_answer", reply)
+    job = run_import(catalog, input_file(tmp_path, rows))
+    before = catalog.report(job)["items"]
+    manual_id = before[4]["id"]
+    with catalog.store.transaction() as unit:
+        manual = unit.get("ingest_job_items", manual_id)
+        unit.add(
+            "classification_decisions",
+            normalized_record_id=manual["normalized_record_id"],
+            method="manual",
+            selection_type="none",
+            status="approved",
+            evidence={"manual_action": "leave_uncategorized"},
+        )
+    seen = []
+
+    def serve(url):
+        """Отдаёт подтверждённое расхождение, блокировку и группу с доказанным исходным товаром."""
+        seen.append(url)
+        if url.endswith("conflict"):
+            return parse_page(product_page(url, "DY200", 100), url)
+        if url.endswith("blocked"):
+            return {"status": "blocked", "reason": "HTTP 403"}
+        assert url.endswith("group")
+        return {"status": "group", "reason": "Товарная группа"}
+
+    catalog.settings.supplier_enrichment_limit = 2
+    monkeypatch.setattr(catalog.supplier, "fetch", serve)
+    client = TestClient(create_app(catalog))
+    route = f"/api/v1/import-jobs/{job}/reclassify?scope=review"
+    preview = client.get(route).json()
+    assert preview["supplier"] == {
+        "selected": 2,
+        "limit": 1,
+        "invalid_url": 1,
+        "missing_url": 1,
+    }
+    assert client.post(route).status_code == 202
+    monkeypatch.setattr(worker, "build_catalog", lambda settings: catalog)
+    assert worker.run(catalog.settings, once=True)["status"] == "worker_once_completed"
+    deferred = catalog.report(job)["items"][2]
+    assert deferred["supplier"]["selection"] == "limit"
+    assert deferred["processing_version"] == before[2]["processing_version"]
+    assert base + "group" not in seen
+
+    catalog.settings.supplier_enrichment_limit = 3
+    options = Namespace(
+        command="reclassify", job_id=job, apply=True, only_remaining=False, scope="review"
+    )
+    monkeypatch.setattr(catalog_cli, "build_catalog", lambda settings: catalog)
+    assert catalog_cli.dispatch_catalog(options, catalog.settings)["queued"]
+    assert worker.run(catalog.settings, once=True)["status"] == "worker_once_completed"
+    after = catalog.report(job)["items"]
+    assert set(seen) == {base + "conflict", base + "blocked", base + "group"}
+    assert after[0]["status"] == after[1]["status"] == after[2]["status"] == "needs_review"
+    assert "не согласуется" in after[0]["classification_reason"]
+    assert after[1]["classification_reason"] == "HTTP 403"
+    assert after[2]["product_id"] == before[2]["product_id"]
+    assert after[2]["supplier"]["outcome"] == "source_product_preserved"
+    assert after[3]["supplier"]["selection"] == "invalid_url"
+    assert after[4]["supplier"] is None and after[4]["status"] == before[4]["status"]
+
+
+@pytest.mark.integration
+@pytest.mark.live
+def test_three_supplier_pages_and_shared_models(db_engine, tmp_path):
+    """Проверяет ровно три документа и реальную классификацию на отдельном стенде."""
+    configured = Settings()
+    if not configured.live_smoke_enabled:
+        pytest.skip("Предметная проверка выполняется командой bash scripts/test.sh --supplier-live")
+    tree_path = Path(".tmp/reports/supplier-taxonomy.json")
+    assert tree_path.is_file(), "Нужна read-only выгрузка фактического дерева"
     service = build_catalog(
         configured.model_copy(
             update={
                 "inference_mode": "live",
                 "job_transport": "postgres",
                 "import_item_concurrency": 1,
-                "supplier_allowed_hosts": ["luis.ru", "medmart.pro"],
                 "supplier_enrichment_limit": 3,
-                "qdrant_collection_alias": catalog.index.alias,
+                "upload_dir": tmp_path / "uploads",
+                "qdrant_collection_alias": "product_taxonomy_categories_test_" + uuid4().hex,
             }
         ),
-        catalog.store.engine,
+        db_engine,
     )
+    tree_count = restore_supplier_tree(service, tree_path)
+    report_file = Path(".tmp/reports/supplier-live-classification.json")
+    report = {"tree_count": tree_count, "rows": [], "phase": "shared_availability"}
+    report_file.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     service.inference.check_availability()
-    root = service.create_category({"name": "Электрика", "reason": "Проверка"}, "test", "electro")
-    parent = service.create_category(
-        {"name": "Системы прокладки кабеля", "parent_id": root["id"], "reason": "Проверка"},
-        "test",
-        "lay",
-    )
-    category = service.create_category(
-        {"name": CATALOG_NAME, "parent_id": parent["id"], "reason": "Проверка"}, "test", "trays"
-    )
+    report["phase"] = "indexing"
+    report_file.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     service.index.sync()
     source = tmp_path / "ksr.xlsx"
     source.write_bytes(workbook())
     service.ksr.publish(service.ksr.import_file(source, True)["sha256"])
+    job = prepare_legacy_supplier_job(service, tmp_path)
+    before = service.report(job)["items"]
+    with service.store.transaction() as unit:
+        original_raw, original_prices = unit.all("raw_records"), unit.all("price_observations")
 
     assert service.reclassify(job, apply=True, scope="review")["eligible"] == 3
     assert service.store.claim_job(job) == job
+    report["phase"] = "reclassification"
+    report_file.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
     service.process(job)
-    rows = []
+    rows = report["rows"]
     for item in service.report(job)["items"]:
         detail = service.item_detail(item["id"])
         rows.append(
@@ -360,18 +603,85 @@ def test_three_supplier_pages_and_shared_models(catalog, tmp_path, monkeypatch):
                 "name": item["name"],
                 "status": item["status"],
                 "category_id": item["category_id"],
+                "category_path": item["category_path"],
                 "product_id": item["product_id"],
                 "vlm_requests": detail["vlm_requests"],
                 "enrichment": detail["supplier_enrichments"],
+                "diagnostic": detail["supplier_diagnostic"],
                 "reason": detail["classification_reason"],
             }
         )
-    Path(".tmp/reports/supplier-live-classification.json").write_text(
-        json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    with service.store.transaction() as unit:
+        report["raw_unchanged"] = original_raw == unit.all("raw_records")
+        report["prices_unchanged"] = original_prices == unit.all("price_observations")
+        report["group_archived"] = (
+            unit.get("products", before[2]["product_id"])["status"] == "retired"
+        )
+    report["repeat_eligible"] = service.reclassify(job, apply=True, scope="review")["eligible"]
+    report["phase"] = "completed"
+    report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     first, second, group = rows
-    assert first["category_id"] == second["category_id"] == category["id"]
+    assert first["status"] == second["status"] == "assigned"
+    assert first["category_id"] == second["category_id"]
+    assert "кабельн" in first["category_path"][-1].casefold()
     assert first["product_id"] != second["product_id"]
+    assert (
+        first["product_id"] == before[0]["product_id"]
+        and second["product_id"] == before[1]["product_id"]
+    )
     assert [item["vlm_requests"] for item in rows] == [1, 1, 0]
     assert [item["enrichment"][0]["status"] for item in rows] == ["product", "product", "group"]
-    assert group["status"] == "needs_review" and group["category_id"] is None
+    assert (
+        group["status"] == "not_product"
+        and group["category_id"] is None
+        and group["product_id"] is None
+    )
+    assert report["raw_unchanged"] and report["prices_unchanged"] and report["group_archived"]
+    assert report["repeat_eligible"] == 0
+
+
+def restore_supplier_tree(service, path: Path) -> int:
+    """Копирует только категории и утверждённые синонимы в тестовую схему."""
+    tree = json.loads(path.read_text(encoding="utf-8-sig"))
+    children = defaultdict(list)
+    for row in tree["categories"]:
+        children[row["parent_id"]].append(row)
+    inserted = 0
+    level = children[None]
+    with service.store.transaction() as unit:
+        while level:
+            for row in level:
+                unit.add("categories", **row)
+                inserted += 1
+            level = [child for row in level for child in children[row["id"]]]
+        for row in tree["aliases"]:
+            unit.add("category_aliases", **row)
+    assert inserted == len(tree["categories"]) and inserted > 100
+    return inserted
+
+
+def prepare_legacy_supplier_job(service, tmp_path) -> str:
+    """Создаёт изолированные аналоги старых строк без подмены решений новой модели."""
+    source = input_file(tmp_path, example_rows())
+    job = service.upload([(source.name, source)])["job"]["id"]
+    service.start(job, "supplier-live:" + job)
+    with service.store.transaction() as unit:
+        for item in unit.all("ingest_job_items", job_id=UUID(job)):
+            norm = unit.get("normalized_records", item["normalized_record_id"])
+            product = service.create_provisional(unit, item, norm["attributes"]["fields"])
+            unit.attach_offer(item["raw_record_id"], product["id"])
+            unit.update(
+                "ingest_job_items", item["id"], status="needs_review", product_id=product["id"]
+            )
+            unit.add(
+                "classification_decisions",
+                normalized_record_id=norm["id"],
+                product_id=product["id"],
+                method="none",
+                selection_type="none",
+                status="needs_review",
+                evidence={"reason": "Неполное прежнее распознавание"},
+            )
+        unit.update("ingest_jobs", job, status="completed_with_issues")
+        unit.refresh_counts(job)
+    return job

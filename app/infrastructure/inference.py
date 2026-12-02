@@ -304,9 +304,12 @@ class SharedInference:
                 used.update(refs)
                 if claim["origin"] == "inferred" and refs:
                     raise invalid("evidence", "Предположение не должно ссылаться на исходный факт")
+                field = "seller_sku" if kind == "seller_code" else kind
+                permitted = {"raw_name", f"raw_{field}", f"supplier_{field}"}
+                if kind in {"brand", "model", "mark", "series"}:
+                    permitted.add("supplier_title")
                 if claim["origin"] == "source" and not any(
-                    ref in {"raw_name", f"raw_{kind}"}
-                    and literal(claim["value"], sources.get(ref, ""))
+                    ref in permitted and literal(claim["value"], sources.get(ref, ""))
                     for ref in refs
                 ):
                     raise invalid("evidence", "Идентификатор отсутствует в указанном исходном поле")
@@ -314,13 +317,33 @@ class SharedInference:
                 used.update(attribute["evidence_ids"])
             if answer["status"] == "recognized" and not used:
                 raise invalid("evidence", "recognized без evidence")
+            supplier_input = "supplier_page" in values["evidence_bundle_json"]
+            if (
+                supplier_input
+                and (
+                    answer["record_kind"] == "category_listing"
+                    or answer["record_kind"] == "product_candidate"
+                    and answer["status"] == "recognized"
+                )
+                and not any(ref.startswith("supplier_") for ref in answer["evidence_ids"])
+            ):
+                raise invalid(
+                    "evidence", "Определение вида страницы требует ссылки на её содержимое"
+                )
+            technical_sources = {
+                "raw_name",
+                "raw_technical_characteristics",
+                "supplier_title",
+                "supplier_characteristics",
+                "supplier_description",
+                "supplier_page_text",
+            }
             answer["attributes"] = [
                 entry
                 for entry in answer["attributes"]
                 if any(
                     literal(value, sources.get(ref, ""))
-                    for ref in {"raw_name", "raw_technical_characteristics"}
-                    & set(entry["evidence_ids"])
+                    for ref in technical_sources & set(entry["evidence_ids"])
                     for value in (
                         entry["value"],
                         entry["value"] + (entry["unit"] or ""),

@@ -24,7 +24,13 @@ from app.application.category_selection import (
     candidate_view,
     suggested_category_ids,
 )
-from app.application.supplier_enrichment import supplier_context
+from app.application.supplier_enrichment import (
+    SUPPLIER_EVIDENCE_VERSION,
+    proven_source_product,
+    supplier_bundle,
+    supplier_context,
+    supplier_url,
+)
 from app.domain.catalog import (
     NORMALIZER_VERSION,
     TERMINAL_ITEMS,
@@ -549,20 +555,32 @@ class CatalogImport:
                         "item.inference",
                         "Завершена попытка обработки",
                         item_id=item["id"],
-                        data={"vlm_requests": usage["vlm_requests"], "algorithm": "answer_2_v2"},
+                        data={
+                            "vlm_requests": usage["vlm_requests"],
+                            "algorithm": "answer_2_v2",
+                            "supplier": usage.get("supplier"),
+                        },
                     )
 
-    def observe_supplier(self, item: dict, url: str) -> dict:
+    def observe_supplier(self, item: dict, url: str) -> tuple[dict, bool]:
         """Переиспользует недавнее наблюдение и сериализует загрузку одной исходной строки."""
         raw_id = item["raw_record_id"]
         max_age = timedelta(seconds=self.settings.supplier_cache_seconds)
         with self.store.record_lock(f"supplier:{raw_id}"):
             with self.store.transaction() as unit:
                 rows = unit.supplier_enrichments(raw_id, limit=1)
-            if rows and datetime.now(UTC) - rows[0]["fetched_at"] < max_age:
-                return rows[0]
+            if (
+                rows
+                and rows[0]["facts"].get("parser_version") == SUPPLIER_EVIDENCE_VERSION
+                and datetime.now(UTC) - rows[0]["fetched_at"] < max_age
+            ):
+                return rows[0], True
             captured = self.supplier.fetch(url)
             captured.setdefault("source_url", url)
+            captured["facts"] = {
+                **captured.get("facts", {}),
+                "parser_version": SUPPLIER_EVIDENCE_VERSION,
+            }
             with self.store.transaction() as unit:
                 result = unit.add("supplier_enrichments", raw_record_id=raw_id, **captured)
                 unit.event(
@@ -572,10 +590,10 @@ class CatalogImport:
                     item_id=item["id"],
                     data={"status": result["status"], "id": result["id"]},
                 )
-            return result
+            return result, False
 
     def review_supplier(self, unit, item: dict, product_id, usage: dict, reason: str) -> None:
-        """Оставляет группу или расхождение на проверке без вывода о конкретном исполнении."""
+        """Сохраняет проверку при недоступности, конфликте или неясности страницы."""
         self.save_unresolved(
             unit,
             item,
@@ -586,6 +604,104 @@ class CatalogImport:
             {"candidates": []},
             method="none",
         )
+
+    def finish_supplier_group(self, unit, item: dict, product_id, usage: dict) -> None:
+        """Исключает подтверждённую группу из активного каталога с сохранением истории."""
+        reason = "Страница поставщика описывает группу, исходная строка не определяет изделие"
+        affected = unit.exclude_group_offer(item, product_id)
+        unit.add(
+            "classification_decisions",
+            normalized_record_id=item["normalized_record_id"],
+            product_id=product_id,
+            method="none",
+            selection_type="none",
+            status="rejected",
+            evidence={**usage, **affected, "reason": reason, "record_kind": "category_listing"},
+        )
+        for task in unit.all(
+            "review_tasks", normalized_record_id=item["normalized_record_id"], status="open"
+        ):
+            if task["kind"] in {"category_selection", "product_match"}:
+                unit.update(
+                    "review_tasks", task["id"], status="resolved", resolution={"reason": reason}
+                )
+        self.finish_item(unit, item, "not_product")
+        unit.event(item["job_id"], "supplier.group", reason, item_id=item["id"], data=affected)
+
+    def enrich_supplier(
+        self,
+        item: dict,
+        norm: dict,
+        fields: dict,
+        product_id,
+        usage: dict,
+        *,
+        confirmed_manually: bool,
+    ) -> tuple[tuple[dict, dict, dict] | None, bool]:
+        """Возвращает контекст изделия, обычную обработку группы или завершает позицию."""
+        usage["supplier"] = diagnostic = {"selection": "selected", "used_vlm": False}
+        reason = None
+        context = None
+        kind = None
+        if not self.supplier:
+            diagnostic["status"] = "disabled"
+            reason = "Обогащение отключено в настройках worker"
+        else:
+            observed, cached = self.observe_supplier(item, fields["origin_url"])
+            diagnostic.update(
+                observation_id=str(observed["id"]),
+                status=observed["status"],
+                method=observed["method"],
+                cached=cached,
+                reason=observed["reason"],
+                page_received=bool(observed["content_sha256"]),
+            )
+            usage["supplier_enrichment_id"] = diagnostic["observation_id"]
+            if observed["status"] == "group":
+                kind = "category_listing"
+            elif observed["status"] == "product" and not observed["facts"].get("page_text"):
+                kind = "product_candidate"
+                context = supplier_context(fields, observed)
+                if not context:
+                    reason = "Карточка поставщика не согласуется с исходной строкой"
+            elif observed["facts"].get("page_text"):
+                self.stage(item, "understanding")
+                before = usage["vlm_requests"]
+                try:
+                    answer = self.understand(item, norm, usage, supplier_observation=observed)
+                except (InvalidModelOutput, DependencyUnavailable) as error:
+                    reason = str(error)
+                else:
+                    kind = answer["record_kind"]
+                    if kind == "product_candidate" and answer["status"] == "recognized":
+                        context = supplier_context(fields, observed, answer)
+                        if not context:
+                            reason = "Карточка поставщика не согласуется с исходной строкой"
+                    elif kind != "category_listing":
+                        reason = "Не удалось подтвердить конкретное изделие: " + answer["reason"]
+                finally:
+                    diagnostic["used_vlm"] = usage["vlm_requests"] > before
+                    diagnostic["understanding_id"] = usage.get("understanding_id")
+            else:
+                reason = observed["reason"] or "Недостаточно сведений со страницы поставщика"
+        diagnostic["record_kind"] = kind
+        if context:
+            usage["understanding_origin"] = "supplier_page"
+            return context, False
+        with self.store.transaction() as unit:
+            if kind == "category_listing":
+                previous = unit.best_understanding(norm["id"], self.inference.mode == "mock")
+                if confirmed_manually or proven_source_product(
+                    fields, previous["answer_json"] if previous else None
+                ):
+                    diagnostic["outcome"] = "source_product_preserved"
+                    return None, False
+                diagnostic["outcome"] = "not_product"
+                self.finish_supplier_group(unit, item, product_id, usage)
+            else:
+                diagnostic.update(outcome="needs_review", reason=reason)
+                self.review_supplier(unit, item, product_id, usage, reason)
+        return None, True
 
     def process_with_budget(self, item: dict, usage: dict) -> None:
         """Сохраняет независимость установления идентичности и классификации."""
@@ -664,30 +780,24 @@ class CatalogImport:
                     evidence={"identity": fast_evidence},
                 )
         product_id = product["id"] if product else None
-        if self.assign_existing(
+        context = None
+        if "supplier_enrichment_requested" in item["issue_codes"]:
+            context, finished = self.enrich_supplier(
+                item,
+                norm,
+                fields,
+                product_id,
+                usage,
+                confirmed_manually=bool(
+                    manual_matches and manual_matches[-1]["status"] == "confirmed"
+                ),
+            )
+            if finished:
+                return
+        if not context and self.assign_existing(
             item, norm, product_id, fields, {"product_type": fields["name"]}, allow_hint=False
         ):
             return
-        context = None
-        if (
-            self.supplier
-            and raw["origin_url"]
-            and "supplier_enrichment_requested" in item["issue_codes"]
-        ):
-            observed = self.observe_supplier(item, raw["origin_url"])
-            usage.update(
-                supplier_enrichment_id=str(observed["id"]),
-                supplier_enrichment_status=observed["status"],
-            )
-            if observed["status"] == "product":
-                context = supplier_context(fields, observed)
-            if observed["status"] == "group" or (observed["status"] == "product" and not context):
-                reason = (
-                    observed["reason"] or "Карточка поставщика не согласуется с исходной строкой"
-                )
-                with self.store.transaction() as unit:
-                    self.review_supplier(unit, item, product_id, usage, reason)
-                return
         if reclassify and product and not context:
             with self.store.record_lock(f"classification:{product['id']}"):
                 with self.store.transaction() as unit:
@@ -712,7 +822,7 @@ class CatalogImport:
                 usage["understanding_origin"] = "raw_name"
             profile = identity_profile(fields, answer)
         product_type = category_product_type(answer)
-        if not product_type or is_bare_identifier(fields):
+        if not product_type or (not context and is_bare_identifier(fields)):
             status = (
                 "not_product"
                 if answer["record_kind"] in {"category_listing", "other"}
@@ -752,12 +862,16 @@ class CatalogImport:
             if product and self.keep_archived_product(unit, item, product["id"]):
                 return
             if context and product and identity_conflicts(unit.product_profile(product), profile):
+                usage["supplier"]["outcome"] = "needs_review"
+                usage["supplier"]["reason"] = (
+                    "Признаки в карточке поставщика расходятся со связанным Product"
+                )
                 self.review_supplier(
                     unit,
                     item,
                     product["id"],
                     usage,
-                    "Признаки в карточке поставщика расходятся со связанным Product",
+                    usage["supplier"]["reason"],
                 )
                 return
             reused = product is not None
@@ -812,7 +926,15 @@ class CatalogImport:
             usage["understanding_origin"] = "raw_name"
         self.classify_saved(item, norm, product, answer, usage)
 
-    def understand(self, item: dict, norm: dict, usage: dict, saved: bool = False) -> dict:
+    def understand(
+        self,
+        item: dict,
+        norm: dict,
+        usage: dict,
+        saved: bool = False,
+        *,
+        supplier_observation: dict | None = None,
+    ) -> dict:
         """Повторно использует валидный answer_1 и хранит технические попытки отдельно."""
         fields = norm["attributes"]["fields"]
         bundle = evidence_bundle(
@@ -821,13 +943,18 @@ class CatalogImport:
             norm["attributes"]["locator"],
             self.settings.inference_max_input_chars,
         )
+        if supplier_observation:
+            bundle = supplier_bundle(
+                bundle, supplier_observation, self.settings.inference_max_input_chars
+            )
         values = {"evidence_bundle_json": bundle}
         provenance = self.inference.provenance(1, values, resolve=False)
-        with self.store.transaction() as unit:
-            previous = unit.best_understanding(norm["id"], self.inference.mode == "mock")
-            if previous:
-                usage["understanding_id"] = str(previous["id"])
-                return previous["answer_json"]
+        if not supplier_observation:
+            with self.store.transaction() as unit:
+                previous = unit.best_understanding(norm["id"], self.inference.mode == "mock")
+                if previous:
+                    usage["understanding_id"] = str(previous["id"])
+                    return previous["answer_json"]
         try:
             provenance = self.inference.provenance(1, values)
             with self.store.transaction() as unit:
@@ -843,6 +970,10 @@ class CatalogImport:
                     [provenance["input_sha256"], "retry", str(cached[0]["id"])]
                 )
             result = self.inference.answer(1, values)
+            if supplier_observation:
+                result["answer_json"]["supplier_content_sha256"] = supplier_observation[
+                    "content_sha256"
+                ]
         except (InvalidModelOutput, DependencyUnavailable) as error:
             usage["answer_1_issues"] = getattr(error, "attempts", [])
             with self.store.transaction() as unit:
@@ -907,7 +1038,7 @@ class CatalogImport:
         product_id = product["id"] if product else None
         fields = fields or norm["attributes"]["fields"]
         product_type = category_product_type(answer)
-        if not product_type or is_bare_identifier(fields):
+        if not product_type or (not fields.get("supplier_title") and is_bare_identifier(fields)):
             with self.store.transaction() as unit:
                 status = (
                     "not_product"
@@ -921,7 +1052,7 @@ class CatalogImport:
             item, norm, product_id, fields, answer, understanding_id=usage.get("understanding_id")
         ):
             return
-        if product_id:
+        if product_id and not fields.get("supplier_title"):
             with self.store.transaction() as unit:
                 after = None
                 if "reclassify_requested" in item["issue_codes"]:
@@ -1448,6 +1579,38 @@ class CatalogImport:
             )
         )
 
+    def supplier_selection(self, unit, job_id, items: list[dict], scope) -> dict:
+        """Объясняет отбор без сетевых запросов, в том числе для preview."""
+        review = [item for item in items if item["status"] == "needs_review"]
+        if not review or scope not in {None, "all", "review"}:
+            return {}
+        sources = unit.supplier_sources(
+            [item["raw_record_id"] for item in review if item["raw_record_id"]]
+        )
+        selection = {}
+        candidates = []
+        for item in review:
+            source = sources.get(item["raw_record_id"])
+            if not source:
+                code, reason = "missing_url", "У строки нет ссылки поставщика"
+            elif not supplier_url(source):
+                code, reason = "invalid_url", "Недопустимый HTTPS-адрес поставщика"
+            else:
+                candidates.append(item["id"])
+                continue
+            selection[item["id"]] = {"selection": code, "reason": reason}
+        selected = unit.supplier_review_ids(
+            job_id, candidates, self.settings.supplier_enrichment_limit
+        )
+        for item_id in candidates:
+            code, reason = (
+                ("selected", "Строка выбрана для чтения страницы поставщика")
+                if item_id in selected
+                else ("limit", "Строка отложена до следующей порции")
+            )
+            selection[item_id] = {"selection": code, "reason": reason}
+        return selection
+
     def reclassify(
         self, job_id, apply: bool = False, *, only_remaining: bool = False, scope=None
     ) -> dict:
@@ -1464,21 +1627,21 @@ class CatalogImport:
                 raise ConflictError("Сначала импортируйте и проиндексируйте справочник КСР")
             selected_scope = scope or (None if only_remaining else "all")
             items = unit.reclassification_items(job["id"], only_remaining, selected_scope)
+            selection = self.supplier_selection(unit, job["id"], items, selected_scope)
+            items = [
+                item
+                for item in items
+                if selection.get(item["id"], {}).get("selection") not in {"limit", "invalid_url"}
+            ]
             if apply:
-                enrichment_ids = (
-                    unit.supplier_review_ids(
-                        job["id"],
-                        self.settings.supplier_allowed_hosts,
-                        self.settings.supplier_enrichment_limit,
-                    )
-                    if self.supplier and selected_scope in {None, "all", "review"}
-                    else set()
-                )
                 items = [
                     item
                     for item in items
-                    if unit.queue_reclassification(item, enrich=item["id"] in enrichment_ids)
+                    if unit.queue_reclassification(
+                        item, enrich=selection.get(item["id"], {}).get("selection") == "selected"
+                    )
                 ]
+                unit.supplier_selection_events(job["id"], selection)
             if apply and items:
                 unit.update(
                     "ingest_jobs",
@@ -1498,7 +1661,12 @@ class CatalogImport:
                 )
         if apply and items:
             self.notify_worker(job_id)
-        return {"id": str(job_id), "eligible": len(items), "queued": bool(apply and items)}
+        return {
+            "id": str(job_id),
+            "eligible": len(items),
+            "queued": bool(apply and items),
+            "supplier": dict(Counter(row["selection"] for row in selection.values())),
+        }
 
     def ksr_backfill(self, job_id, apply=False) -> dict:
         """Ставит распределённые Product в существующую очередь без повторного импорта."""
@@ -1736,6 +1904,9 @@ class CatalogImport:
             detail["classification_algorithm"] = inference.get(
                 "algorithm", evidence.get("strategy")
             )
+            detail["supplier_diagnostic"] = unit.supplier_diagnostics(
+                item["job_id"], item["id"]
+            ).get(item["id"])
             detail["suggested_categories"] = []
             if (
                 latest
@@ -1772,6 +1943,7 @@ class CatalogImport:
                 "created_at",
                 "method",
                 "status",
+                "evidence",
             )
             identity_matches = unit.related(
                 "product_match_decisions",
@@ -1785,6 +1957,7 @@ class CatalogImport:
             tasks = unit.related(
                 "review_tasks", "normalized_record_id", norm_ids, "normalized_record_id", "id"
             )
+            supplier = unit.supplier_diagnostics(job_id)
             database_counts = unit.catalog_counts()
             duplicate_key_groups = unit.duplicate_key_groups()
         categories = {str(c["id"]): c for c in self.store.categories()}
@@ -1818,6 +1991,8 @@ class CatalogImport:
                 decision_method=last["method"] if last else None,
                 decision_status=last["status"] if last else None,
                 identity=identities.get(key),
+                supplier=supplier.get(row["id"]),
+                classification_reason=last["evidence"].get("reason") if last else None,
                 review_task_ids=task_ids[key],
             )
         return json_value(

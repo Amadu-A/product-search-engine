@@ -4,19 +4,45 @@
 import hashlib
 import ipaddress
 import json
+import re
 import socket
 import threading
 import time
 from fnmatch import fnmatchcase
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 from lxml import etree, html
 
+from app.application.supplier_enrichment import supplier_url
 from app.domain.catalog import normalize_text
 
 AGENT = "ProductSearchEngine"
+MAX_REDIRECTS = 2
+REDIRECTS = {301, 302, 303, 307, 308}
+TRANSITION_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32")
+)
 GROUP_TYPES = {"CollectionPage", "ProductGroup"}
+HTML_FIELDS = {
+    "бренд": "brand",
+    "brand": "brand",
+    "производитель": "manufacturer",
+    "изготовитель": "manufacturer",
+    "manufacturer": "manufacturer",
+    "артикул производителя": "mpn",
+    "артикул изготовителя": "mpn",
+    "mpn": "mpn",
+    "код товара": "sku",
+    "код продавца": "sku",
+    "sku": "sku",
+    "модель": "model",
+    "model": "model",
+    "тип изделия": "product_type",
+    "назначение": "purpose",
+    "категория": "category",
+}
 
 
 def text_value(value, limit: int = 300) -> str | None:
@@ -92,15 +118,13 @@ def html_product(document, url: str, heading: str | None) -> dict:
     """Извлекает карточку с явной разметкой Product и её собственными атрибутами."""
     scopes = document.xpath(
         "//*[@itemscope and (@itemtype='https://schema.org/Product' "
-        "or @itemtype='http://schema.org/Product')]"
+        "or @itemtype='http://schema.org/Product') and .//h1]"
     )
     if len(scopes) != 1 or not heading:
         return {}
     scope = scopes[0]
-    if not scope.xpath(".//h1"):
-        return {}
     result = {"name": heading, "url": url}
-    for key in ("name", "mpn", "sku", "brand", "manufacturer", "category"):
+    for key in ("name", "mpn", "sku", "brand", "manufacturer", "model", "category", "description"):
         nodes = scope.xpath(".//*[@itemprop=$key]", key=key)
         if len(nodes) == 1:
             node = nodes[0]
@@ -111,6 +135,80 @@ def html_product(document, url: str, heading: str | None) -> dict:
         if len(row) == 2 and row[0].tag == "th" and row[1].tag == "td"
     ]
     return result
+
+
+def plain_html(document, heading: str | None) -> tuple[dict, dict]:
+    """Читает основной видимый текст, явные поля и структурные признаки обычной страницы."""
+    paths = document.xpath(
+        "//nav[contains(translate(@aria-label,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),"
+        "'breadcrumb') or contains(@aria-label,'лебные') or contains(@class,'breadcrumb')]"
+        "//*[self::a or @aria-current='page']"
+    )
+    main = document.xpath("//main | //*[@role='main']")
+    primary = main[0] if len(main) == 1 else document.find("body")
+    if primary is None:
+        return {}, {}
+    ignored = primary.xpath(
+        "./header | .//script | .//style | .//template | .//noscript"
+        " | .//nav | .//footer | .//aside"
+        " | .//*[@hidden or @aria-hidden='true' or @role='navigation'"
+        " or @role='complementary' or contains(@class,'recommend')"
+        " or contains(@class,'related-product') or contains(@class,'advert')"
+        " or contains(@class,'similar-product')]"
+    )
+    for element in reversed(ignored):
+        element.drop_tree()
+    fields = {}
+    conflicts = set()
+    properties = []
+    for label in primary.xpath(".//tr/th[1] | .//tr/td[1] | .//dt")[:80]:
+        value = label.getnext()
+        if value is None or value.tag not in {"td", "dd"}:
+            continue
+        name = text_value(label.text_content(), 100)
+        content = text_value(value.text_content(), 240)
+        if not name or not content:
+            continue
+        key = HTML_FIELDS.get(name.casefold().rstrip(":").strip())
+        if key:
+            if key in fields and fields[key] != content:
+                conflicts.add(key)
+            fields[key] = content
+        elif not key:
+            properties.append({"name": name, "value": content})
+    path = [name for node in paths[:20] if (name := text_value(node.text_content(), 150))]
+    description = document.xpath("//meta[@name='description']/@content")
+    descriptions = primary.xpath(".//*[@itemprop='description']")
+    for key in conflicts:
+        fields.pop(key)
+    return (
+        {
+            **fields,
+            "name": heading,
+            "description": text_value(
+                descriptions[0].text_content() if descriptions else next(iter(description), None),
+                600,
+            ),
+            "additionalProperty": properties,
+        },
+        {
+            "breadcrumbs": [
+                name
+                for name in path
+                if name.casefold() not in {"главная", "каталог", "home", "catalog"}
+                and name != heading
+            ],
+            "page_text": text_value(" ".join(primary.itertext()), 3600),
+            "structure": {
+                "main": len(main) == 1,
+                "heading": bool(heading),
+                "product_metadata": bool(
+                    document.xpath("//meta[@property='og:type' and @content='product']")
+                ),
+                "labelled_properties": len(fields),
+            },
+        },
+    )
 
 
 def parse_page(body: bytes, url: str) -> dict:
@@ -148,29 +246,42 @@ def parse_page(body: bytes, url: str) -> dict:
     listing = any("ItemList" in types(entity) for entity in records)
     if len(products) > 1 or (listing and products and not products[0].get("url")):
         return {"status": "ambiguous", "reason": "На странице несколько возможных изделий"}
-    if not products and listing:
+    semantic_product = html_product(document, url, heading) if not products else {}
+    if not products and listing and not semantic_product:
         return {
             "status": "group",
             "reason": "Страница поставщика содержит список изделий",
             "facts": {"title": heading, "breadcrumbs": breadcrumbs(records, url)},
         }
-    entity = products[0] if products else html_product(document, url, heading)
+    marked = products[0] if products else semantic_product
+    ordinary, context = plain_html(document, heading)
+    entity = {**{k: v for k, v in ordinary.items() if v}, **marked}
     title = text_value(entity.get("name"), 500)
     mpn, sku = (text_value(entity.get(field), 100) for field in ("mpn", "sku"))
-    if not title or not (mpn or sku or entity.get("gtin")) or entity.get("hasVariant"):
-        return {"status": "ambiguous", "reason": "Не подтверждена карточка конкретного изделия"}
-    # Заголовок карточки бывает подробнее JSON-LD. Связываем его по идентификатору.
+    if entity.get("hasVariant"):
+        return {
+            "status": "group",
+            "reason": "Страница описывает несколько исполнений",
+            "facts": {"title": heading or title, "breadcrumbs": breadcrumbs(records, url)},
+        }
+    # Более полный заголовок относится к изделию, если в нём тот же идентификатор.
     if heading and any(code and code.casefold() in heading.casefold() for code in (mpn, sku)):
         title = heading
     properties = entity.get("additionalProperty")
     facts = {
+        **context,
         "title": title,
         "mpn": mpn,
         "seller_sku": sku,
         "brand": text_value(entity.get("brand"), 120),
         "manufacturer": text_value(entity.get("manufacturer"), 120),
+        "model": text_value(entity.get("model"), 120),
+        "product_type": text_value(entity.get("product_type"), 160),
+        "purpose": text_value(entity.get("purpose"), 250),
+        "description": text_value(entity.get("description"), 600),
         "site_category": text_value(entity.get("category")),
-        "breadcrumbs": breadcrumbs(records, url, product_name=text_value(entity.get("name"))),
+        "breadcrumbs": breadcrumbs(records, url, product_name=text_value(entity.get("name")))
+        or context.get("breadcrumbs", []),
         "characteristics": [
             {"name": label, "value": value, "unit": text_value(row.get("unitText"), 30)}
             for row in (properties[:40] if isinstance(properties, list) else [])
@@ -179,7 +290,45 @@ def parse_page(body: bytes, url: str) -> dict:
             and (value := text_value(row.get("value"), 240))
         ],
     }
-    return {"status": "product", "facts": facts, "method": "json_ld" if products else "html"}
+    concrete = bool(title and (mpn or sku or entity.get("gtin")) and marked)
+    method = "json_ld" if products else "html" if marked else "html_text"
+    if title:
+        length = re.search(r"(?<![\w-])[LЛ]\s*(\d+(?:[.,]\d+)?)\s*(мм|mm)?(?![\w-])", title, re.I)
+        characteristics = facts["characteristics"]
+        millimeters = any(
+            re.search(r"(?:мм|mm)$", row["unit"] or row["value"], re.I) for row in characteristics
+        )
+        if (
+            length
+            and (length[2] or millimeters)
+            and not any("длина" in row["name"].casefold() for row in characteristics)
+        ):
+            characteristics.append({"name": "Длина", "value": length[1], "unit": "мм"})
+    if concrete and (
+        facts["site_category"] or facts["breadcrumbs"] or facts["product_type"] or facts["purpose"]
+    ):
+        facts.pop("page_text", None)
+    return {
+        "status": "product" if concrete else "ambiguous",
+        "facts": facts,
+        "method": method,
+        **({} if concrete else {"reason": "Для определения вида страницы требуется анализ"}),
+    }
+
+
+class UnsafeSupplierAddress(ValueError):
+    """Останавливает загрузку при запрещённом адресе или небезопасном переходе."""
+
+
+def is_public_ip(address) -> bool:
+    """Исключает непубличные и переходные адреса, способные маршрутизироваться внутрь."""
+    return (
+        address.is_global
+        and not address.is_multicast
+        and not address.is_reserved
+        and not getattr(address, "ipv4_mapped", None)
+        and not any(address in network for network in TRANSITION_NETWORKS)
+    )
 
 
 def public_address(host: str) -> str:
@@ -188,8 +337,8 @@ def public_address(host: str) -> str:
         ipaddress.ip_address(entry[4][0])
         for entry in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     }
-    if not ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in ips):
-        raise ValueError("В DNS есть непубличный адрес")
+    if not ips or any(not is_public_ip(ip) for ip in ips):
+        raise UnsafeSupplierAddress("В DNS есть непубличный адрес")
     return str(min(ips, key=lambda ip: (ip.version, int(ip))))
 
 
@@ -230,11 +379,10 @@ def robots_policy(text: str, url: str) -> tuple[bool, int]:
 
 
 class SupplierPages:
-    """Ограниченная загрузка HTTPS без cookies, прокси, переходов и повторов."""
+    """Ограниченная загрузка публичного HTTPS с проверкой каждого перехода."""
 
     def __init__(self, settings, *, transport=None, resolver=public_address):
         """Получает настройки проекта и заменяемые сетевые зависимости для тестов."""
-        self.hosts = frozenset(settings.supplier_allowed_hosts)
         self.timeout = settings.supplier_timeout_seconds
         self.max_bytes = settings.supplier_max_bytes
         self.interval = settings.http_min_interval_seconds
@@ -242,15 +390,51 @@ class SupplierPages:
         self.lock = threading.Lock()
         self.last_request = 0.0
 
-    def _read(self, client, url: httpx.URL, address: str, limit: int, *, html_only: bool) -> bytes:
-        """Проверяет статус, тип и размер, используя закреплённое соединение с TLS."""
+    def _read(
+        self,
+        client,
+        url: httpx.URL,
+        address: str,
+        limit: int,
+        *,
+        html_only: bool,
+        delay=0,
+    ) -> tuple[bytes, str | None]:
+        """Ограничивает каждый запрос и возвращает переход для отдельной проверки."""
+        time.sleep(max(0, max(self.interval, delay) - (time.monotonic() - self.last_request)))
+        client.cookies.clear()
+        try:
+            return self._request(client, url, address, limit, html_only=html_only)
+        finally:
+            self.last_request = time.monotonic()
+
+    def _request(
+        self,
+        client,
+        url: httpx.URL,
+        address: str,
+        limit: int,
+        *,
+        html_only: bool,
+    ) -> tuple[bytes, str | None]:
+        """Читает ответ с закреплённым IP, исходным Host и проверяемым именем TLS."""
         deadline = time.monotonic() + self.timeout
         with client.stream(
             "GET",
             url.copy_with(host=address),
-            headers={"Host": url.host, "User-Agent": AGENT, "Accept-Encoding": "identity"},
+            headers={
+                "Host": url.netloc.decode("ascii"),
+                "User-Agent": AGENT,
+                "Accept-Encoding": "identity",
+            },
             extensions={"sni_hostname": url.host},
         ) as response:
+            if response.status_code in REDIRECTS:
+                location = response.headers.get("location")
+                target = supplier_url(urljoin(str(url), location)) if location else None
+                if not target:
+                    raise UnsafeSupplierAddress("Недопустимый адрес перенаправления")
+                return b"", target
             response.raise_for_status()
             mime = response.headers.get("content-type", "").split(";", 1)[0].lower()
             allowed = {"text/html", "application/xhtml+xml"} if html_only else {"text/plain"}
@@ -264,24 +448,40 @@ class SupplierPages:
                 if len(data) + len(block) > limit or time.monotonic() > deadline:
                     raise ValueError("Превышен лимит чтения страницы поставщика")
                 data.extend(block)
-            return bytes(data)
+            return bytes(data), None
+
+    def _address(self, url: httpx.URL) -> str:
+        """Разрешает имя каждого перехода заново и передаёт клиенту только проверенный IP."""
+        try:
+            address = ipaddress.ip_address(url.host)
+        except ValueError:
+            address = ipaddress.ip_address(self.resolver(url.host))
+        if not is_public_ip(address):
+            raise UnsafeSupplierAddress("Адрес поставщика не является публичным")
+        return str(address)
+
+    def _robots(self, client, page: httpx.URL, address: str) -> tuple[bool, int]:
+        """Читает robots.txt с теми же сетевыми проверками и ограниченным числом переходов."""
+        url = page.copy_with(path="/robots.txt", query=None, fragment=None)
+        for _ in range(MAX_REDIRECTS + 1):
+            try:
+                body, target = self._read(client, url, address, 262144, html_only=False)
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code in {404, 410}:
+                    return True, 0
+                raise
+            if not target:
+                return robots_policy(body.decode("utf-8-sig"), str(page))
+            url = httpx.URL(target)
+            address = self._address(url)
+        raise UnsafeSupplierAddress("Лимит перенаправлений robots.txt исчерпан")
 
     def fetch(self, url: str) -> dict:
-        """Загружает robots.txt и одну карточку после повторной проверки политики."""
+        """Загружает страницу, проверяя DNS, TLS и robots.txt на каждом допустимом переходе."""
+        current = supplier_url(url)
+        if current is None:
+            return {"status": "blocked", "reason": "Недопустимый HTTPS-адрес поставщика"}
         try:
-            parts = urlsplit(url)
-            host = parts.hostname
-            if (
-                parts.scheme != "https"
-                or host not in self.hosts
-                or parts.port not in {None, 443}
-                or parts.username is not None
-                or parts.password is not None
-                or len(url) > 2000
-                or any(char.isspace() or ord(char) < 32 for char in url)
-            ):
-                return {"status": "blocked", "reason": "Адрес поставщика не разрешён"}
-            url = urlunsplit(("https", host, parts.path or "/", parts.query, ""))
             with (
                 self.lock,
                 httpx.Client(
@@ -289,19 +489,13 @@ class SupplierPages:
                     trust_env=False,
                     transport=self.transport,
                     follow_redirects=False,
+                    limits=httpx.Limits(max_keepalive_connections=0),
                 ) as client,
             ):
-                address = self.resolver(host)
-                time.sleep(max(0, self.interval - (time.monotonic() - self.last_request)))
-                try:
-                    robots_url = httpx.URL(f"https://{host}/robots.txt")
-                    try:
-                        robots = self._read(client, robots_url, address, 262144, html_only=False)
-                    except httpx.HTTPStatusError as error:
-                        if error.response.status_code not in {404, 410}:
-                            raise
-                        robots = b""
-                    permitted, delay = robots_policy(robots.decode("utf-8-sig"), url)
+                for _ in range(MAX_REDIRECTS + 1):
+                    page = httpx.URL(current)
+                    address = self._address(page)
+                    permitted, delay = self._robots(client, page, address)
                     if not permitted:
                         return {"status": "blocked", "reason": "robots.txt запрещает загрузку"}
                     if delay > 10:
@@ -309,15 +503,27 @@ class SupplierPages:
                             "status": "blocked",
                             "reason": "Задержка robots.txt превышает лимит",
                         }
-                    time.sleep(max(delay, self.interval))
-                    client.cookies.clear()
-                    body = self._read(
-                        client, httpx.URL(url), address, self.max_bytes, html_only=True
+                    body, target = self._read(
+                        client,
+                        page,
+                        address,
+                        self.max_bytes,
+                        html_only=True,
+                        delay=delay,
                     )
-                finally:
-                    self.last_request = time.monotonic()
-            result = parse_page(body, url)
-            return {**result, "source_url": url, "content_sha256": hashlib.sha256(body).hexdigest()}
+                    if not target:
+                        break
+                    current = target
+                else:
+                    raise UnsafeSupplierAddress("Лимит перенаправлений страницы исчерпан")
+            result = parse_page(body, current)
+            return {
+                **result,
+                "source_url": current,
+                "content_sha256": hashlib.sha256(body).hexdigest(),
+            }
+        except UnsafeSupplierAddress as error:
+            return {"status": "blocked", "reason": str(error)}
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             return {

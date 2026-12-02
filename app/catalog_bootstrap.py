@@ -27,5 +27,5 @@ def build_catalog(settings: Settings | None = None, engine=None) -> CatalogImpor
         JobQueue(settings),
         settings,
         ksr=KsrDirectory(store, index, inference, settings),
-        supplier=SupplierPages(settings) if settings.supplier_allowed_hosts else None,
+        supplier=SupplierPages(settings),
     )

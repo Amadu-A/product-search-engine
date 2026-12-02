@@ -9,7 +9,7 @@ from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import distinct_on, insert
+from sqlalchemy.dialects.postgresql import ARRAY, distinct_on, insert
 
 from app.domain.catalog import (
     CatalogError,
@@ -371,6 +371,55 @@ class CatalogSession:
             .values(job_id=job_id, file_id=file_id, source_run_id=run_id)
         )
 
+    def supplier_selection_events(self, job_id, selection: dict) -> None:
+        """Сохраняет причины отбора одной пакетной записью событий."""
+        if selection:
+            self.connection.execute(
+                self.table("ingest_job_events").insert(),
+                [
+                    {
+                        "job_id": job_id,
+                        "item_id": item_id,
+                        "type": "supplier.selection",
+                        "level": "info",
+                        "message": data["reason"],
+                        "data": data,
+                    }
+                    for item_id, data in selection.items()
+                ],
+            )
+
+    def supplier_diagnostics(self, job_id, item_id=None) -> dict:
+        """Возвращает решение отбора и результат обогащения последней операции."""
+        events = self.table("ingest_job_events")
+        query = sa.select(events.c.item_id, events.c.type, events.c.data, events.c.event_id).where(
+            events.c.job_id == job_id,
+            sa.or_(
+                events.c.type == "supplier.selection",
+                (events.c.type == "item.inference") & events.c.data["supplier"].astext.is_not(None),
+            ),
+        )
+        if item_id:
+            query = query.where(events.c.item_id == item_id)
+        query = query.ext(distinct_on(events.c.item_id, events.c.type)).order_by(
+            events.c.item_id, events.c.type, events.c.event_id.desc()
+        )
+        selected, attempts = {}, {}
+        for row in self.connection.execute(query):
+            target = selected if row.type == "supplier.selection" else attempts
+            target[row.item_id] = (row.event_id, row.data)
+        return {
+            key: {
+                **data,
+                **(
+                    attempts[key][1]["supplier"]
+                    if key in attempts and attempts[key][0] > order
+                    else {}
+                ),
+            }
+            for key, (order, data) in selected.items()
+        }
+
     def save_understanding(self, normalized_id, provenance: dict, result: dict):
         """Заполняет cache; техническую ошибку допускает заменить успешным retry."""
         table = self.table("product_understandings")
@@ -418,6 +467,7 @@ class CatalogSession:
                 answers.c.normalized_record_id == normalized_id,
                 sa.or_(recognized, partial),
                 answers.c.answer_json.is_not(None),
+                answers.c.answer_json["supplier_content_sha256"].astext.is_(None),
                 mode if mock else ~mode,
             )
             .order_by(recognized.desc(), answers.c.created_at.desc(), answers.c.id)
@@ -561,20 +611,11 @@ class CatalogSession:
         )
         return [dict(row) for row in self.connection.execute(query).mappings()]
 
-    def supplier_review_ids(self, job_id, hosts: list[str], limit: int) -> set[UUID]:
-        """Выбирает ограниченную порцию неясных строк со ссылками из списка поставщиков."""
-        items, raw, decisions = (
-            self.table(name)
-            for name in ("ingest_job_items", "raw_records", "classification_decisions")
-        )
-        related = decisions.c.normalized_record_id == items.c.normalized_record_id
-        latest = (
-            sa.select(decisions.c.id, decisions.c.evidence)
-            .where(related)
-            .order_by(decisions.c.created_at.desc(), decisions.c.id)
-            .limit(1)
-            .lateral()
-        )
+    def supplier_review_ids(self, job_id, candidates: list[UUID], limit: int) -> set[UUID]:
+        """Выбирает порцию подходящих строк, начиная с ранее не обогащённых."""
+        if not candidates:
+            return set()
+        items = self.table("ingest_job_items")
         observations = self.table("supplier_enrichments")
         last_observed_at = (
             sa.select(observations.c.fetched_at)
@@ -583,40 +624,24 @@ class CatalogSession:
             .limit(1)
             .scalar_subquery()
         )
-        products = self.table("products")
         query = (
             sa.select(items.c.id)
-            .join(raw, raw.c.id == items.c.raw_record_id)
-            .outerjoin(latest, sa.true())
             .where(
                 items.c.job_id == UUID(str(job_id)),
                 items.c.status == "needs_review",
-                ~self.technical_errors(items),
-                sa.or_(
-                    *(
-                        sa.func.lower(raw.c.origin_url).like(f"https://{host}{port}/%")
-                        for host in hosts
-                        for port in ("", ":443")
-                    )
-                ),
-                sa.or_(
-                    latest.c.id.is_(None),
-                    latest.c.evidence["answer_2"]["decision"]["cause"].astext == "uncertain",
-                    latest.c.evidence["supplier_enrichment_status"].astext.in_(
-                        ["group", "product"]
-                    ),
-                ),
-                ~sa.exists().where(
-                    related, decisions.c.method == "manual", decisions.c.status == "approved"
-                ),
-                ~sa.exists().where(
-                    products.c.id == items.c.product_id, products.c.status == "retired"
-                ),
+                items.c.id == sa.any_(sa.cast(candidates, ARRAY(sa.Uuid()))),
             )
             .order_by(last_observed_at.asc().nulls_first(), items.c.file_id, items.c.item_position)
             .limit(limit)
         )
         return set(self.connection.scalars(query))
+
+    def supplier_sources(self, raw_ids: list[UUID]) -> dict:
+        """Читает адреса для диагностики отбора одной пакетной выборкой."""
+        return {
+            row["id"]: row["origin_url"]
+            for row in self.related("raw_records", "id", raw_ids, "id", "origin_url")
+        }
 
     def supplier_enrichments(self, raw_id, limit: int = 10) -> list[dict]:
         """Читает последние наблюдения по индексу, сохраняя исходные данные отдельно."""
@@ -2430,6 +2455,56 @@ class CatalogSession:
             sa.select(sa.func.count()).select_from(items).where(items.c.product_id == product_id)
         )
         return {"offers_archived": retired_offers, "linked_items": linked_items}
+
+    def exclude_group_offer(self, item: dict, product_id) -> dict:
+        """Скрывает предложения этой строки и изолированный ошибочный Product, сохраняя цены."""
+        raw_id = item["raw_record_id"]
+        items, offers, observations = (
+            self.table(name) for name in ("ingest_job_items", "offers", "price_observations")
+        )
+        product = self.get("products", product_id, lock=True) if product_id else None
+        other_row = sa.and_(items.c.id != item["id"], items.c.status != "not_product")
+        if self.connection.scalar(
+            sa.select(
+                sa.exists().where(
+                    other_row, items.c.raw_record_id == raw_id, items.c.status == "assigned"
+                )
+            )
+        ):
+            return {"product_archived": False, "offers_archived": 0}
+        own_offers = sa.select(observations.c.offer_id).where(
+            observations.c.raw_record_id == raw_id
+        )
+        independent = sa.exists().where(
+            observations.c.offer_id == offers.c.id, observations.c.raw_record_id != raw_id
+        )
+        changed = self.connection.execute(
+            offers.update()
+            .where(offers.c.id.in_(own_offers), ~independent, offers.c.status != "retired")
+            .values(status="retired", updated_at=datetime.now(UTC))
+        ).rowcount
+        archive = (
+            product
+            and product["status"] == "provisional"
+            and not product["category_id"]
+            and not self.connection.scalar(
+                sa.select(
+                    sa.exists().where(
+                        other_row, items.c.product_id == product_id, items.c.raw_record_id != raw_id
+                    )
+                )
+            )
+            and not self.connection.scalar(
+                sa.select(
+                    sa.exists().where(
+                        offers.c.product_id == product_id, offers.c.status != "retired"
+                    )
+                )
+            )
+        )
+        if archive:
+            self.retire_product(product_id)
+        return {"product_archived": bool(archive), "offers_archived": changed}
 
     def unarchived_not_products(self, job_id, lock: bool = False) -> list[dict]:
         """Выбирает позиции «Не товар» текущего задания, не затрагивая его историю."""

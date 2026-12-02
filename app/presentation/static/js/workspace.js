@@ -244,7 +244,8 @@ function renderItemDetail() {
   const decisions = detail.decisions.map(decision => ({...decision,evidence:{...decision.evidence,raw_response_text:undefined}}));
   $('#detail-trace').textContent = JSON.stringify(
     {understanding, matching: detail.matches, classification: decisions,
-      supplier: detail.supplier_enrichments, observations: detail.observations},
+      supplier: {diagnostic: detail.supplier_diagnostic, observations: detail.supplier_enrichments},
+      observations: detail.observations},
     (key, value) => key === 'raw_response_text' ? undefined : value,
     2
   );
@@ -389,8 +390,16 @@ listen('#reclassify-button','click',async event => {
   try {
     const path = `/import-jobs/${jobId}/reclassify?scope=${$('#reclassify-scope').value}`;
     const preview = await api(path);
-    if (!preview.eligible) return notice('Нет позиций для повторной классификации');
-    if (!window.confirm(`Распределить повторно ${preview.eligible} позиций?`)) return;
+    if (!preview.eligible) return notice(preview.supplier?.invalid_url ?
+      'Нет позиций с допустимой ссылкой для повторной классификации' :
+      'Нет позиций для повторной классификации');
+    const supplier = preview.supplier || {};
+    const supplierPreview = [
+      ['selected', 'К чтению страницы'], ['invalid_url', 'Недопустимый адрес'],
+      ['limit', 'В следующей порции'],
+      ['missing_url', 'Без ссылки'],
+    ].filter(([key]) => supplier[key]).map(([key, label]) => `${label} — ${supplier[key]}`);
+    if (!window.confirm([`Распределить повторно ${preview.eligible} позиций?`, ...supplierPreview].join('\n'))) return;
     const result = await api(path, {method:'POST'});
     if (jobId !== state.job) return;
     if (result.queued) await selectJob(jobId);
