@@ -561,9 +561,80 @@ class CatalogSession:
         )
         return [dict(row) for row in self.connection.execute(query).mappings()]
 
-    def queue_reclassification(self, item: dict) -> bool:
+    def supplier_review_ids(self, job_id, hosts: list[str], limit: int) -> set[UUID]:
+        """Выбирает ограниченную порцию неясных строк со ссылками из списка поставщиков."""
+        items, raw, decisions = (
+            self.table(name)
+            for name in ("ingest_job_items", "raw_records", "classification_decisions")
+        )
+        related = decisions.c.normalized_record_id == items.c.normalized_record_id
+        latest = (
+            sa.select(decisions.c.id, decisions.c.evidence)
+            .where(related)
+            .order_by(decisions.c.created_at.desc(), decisions.c.id)
+            .limit(1)
+            .lateral()
+        )
+        observations = self.table("supplier_enrichments")
+        last_observed_at = (
+            sa.select(observations.c.fetched_at)
+            .where(observations.c.raw_record_id == items.c.raw_record_id)
+            .order_by(observations.c.fetched_at.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        products = self.table("products")
+        query = (
+            sa.select(items.c.id)
+            .join(raw, raw.c.id == items.c.raw_record_id)
+            .outerjoin(latest, sa.true())
+            .where(
+                items.c.job_id == UUID(str(job_id)),
+                items.c.status == "needs_review",
+                ~self.technical_errors(items),
+                sa.or_(
+                    *(
+                        sa.func.lower(raw.c.origin_url).like(f"https://{host}{port}/%")
+                        for host in hosts
+                        for port in ("", ":443")
+                    )
+                ),
+                sa.or_(
+                    latest.c.id.is_(None),
+                    latest.c.evidence["answer_2"]["decision"]["cause"].astext == "uncertain",
+                    latest.c.evidence["supplier_enrichment_status"].astext.in_(
+                        ["group", "product"]
+                    ),
+                ),
+                ~sa.exists().where(
+                    related, decisions.c.method == "manual", decisions.c.status == "approved"
+                ),
+                ~sa.exists().where(
+                    products.c.id == items.c.product_id, products.c.status == "retired"
+                ),
+            )
+            .order_by(last_observed_at.asc().nulls_first(), items.c.file_id, items.c.item_position)
+            .limit(limit)
+        )
+        return set(self.connection.scalars(query))
+
+    def supplier_enrichments(self, raw_id, limit: int = 10) -> list[dict]:
+        """Читает последние наблюдения по индексу, сохраняя исходные данные отдельно."""
+        table = self.table("supplier_enrichments")
+        rows = self.connection.execute(
+            sa.select(table)
+            .where(table.c.raw_record_id == UUID(str(raw_id)))
+            .order_by(table.c.fetched_at.desc(), table.c.id)
+            .limit(limit)
+        ).mappings()
+        return [dict(row) for row in rows]
+
+    def queue_reclassification(self, item: dict, *, enrich: bool = False) -> bool:
         """Ставит в очередь лишь неизменившуюся позицию и инвалидирует старый UI preview."""
         table = self.table("ingest_job_items")
+        requested = {"reclassify_requested"}
+        if enrich:
+            requested.add("supplier_enrichment_requested")
         result = self.connection.execute(
             table.update()
             .where(
@@ -574,7 +645,12 @@ class CatalogSession:
             .values(
                 status="pending",
                 issue_codes=sorted(
-                    (set(item["issue_codes"]) - TECHNICAL_ISSUES) | {"reclassify_requested"}
+                    (
+                        set(item["issue_codes"])
+                        - TECHNICAL_ISSUES
+                        - {"supplier_enrichment_requested"}
+                    )
+                    | requested
                 ),
                 processing_version=item["processing_version"] + 1,
                 updated_at=datetime.now(UTC),
@@ -723,10 +799,12 @@ class CatalogSession:
             "matches": [],
             "decisions": [],
             "observations": [],
+            "supplier_enrichments": [],
             "product": self.get("products", item["product_id"]) if item["product_id"] else None,
         }
         if item["raw_record_id"]:
             result["raw"] = self.get("raw_records", item["raw_record_id"])
+            result["supplier_enrichments"] = self.supplier_enrichments(item["raw_record_id"])
             result["observations"] = self.all(
                 "price_observations", raw_record_id=item["raw_record_id"]
             )

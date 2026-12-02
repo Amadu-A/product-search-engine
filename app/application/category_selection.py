@@ -130,7 +130,8 @@ class CategoryClassifier:
     def select(self, fields: dict, answer: dict, emit: Event) -> CategorySelection:
         """Передаёт компактный контекст модели и проверяет решение без смыслового повтора."""
         answer = category_understanding(fields["name"], answer)
-        candidates, warnings = self.index.candidates({**answer, "source_name": fields["name"]})
+        title = fields.get("supplier_title") or fields["name"]
+        candidates, warnings = self.index.candidates({**answer, "source_name": title})
         parents = [
             c
             for c in self.index.parent_candidates(candidates)
@@ -153,7 +154,7 @@ class CategoryClassifier:
         )
         values = {
             "answer_1_json": {
-                "source_product_name": fields["name"],
+                "source_product_name": title,
                 "source_characteristics": fields.get("technical_characteristics"),
                 "source_unit": fields.get("unit"),
                 **answer,

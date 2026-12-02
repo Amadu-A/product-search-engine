@@ -243,7 +243,8 @@ function renderItemDetail() {
   const understanding = detail.understandings.map(({raw_response_text,...answer}) => answer);
   const decisions = detail.decisions.map(decision => ({...decision,evidence:{...decision.evidence,raw_response_text:undefined}}));
   $('#detail-trace').textContent = JSON.stringify(
-    {understanding, matching: detail.matches, classification: decisions, observations: detail.observations},
+    {understanding, matching: detail.matches, classification: decisions,
+      supplier: detail.supplier_enrichments, observations: detail.observations},
     (key, value) => key === 'raw_response_text' ? undefined : value,
     2
   );

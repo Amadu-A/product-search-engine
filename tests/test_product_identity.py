@@ -263,6 +263,7 @@ def test_parallel_import_product_reuse_and_category_short_circuit(catalog, tmp_p
 @pytest.mark.integration
 def test_merge_keeps_earliest_original_offers_and_progress(catalog, tmp_path, monkeypatch):
     """План старого каталога переносит связи и цены, повтор не создаёт новый перенос."""
+    monkeypatch.setattr(catalog.settings, "import_item_concurrency", 1)
     names = ["Светильник EKF 220В 5Вт ELM025", "Светильник щитовой ELM025 EKF 5Вт 220В"]
     job = run_import(
         catalog,

@@ -6,12 +6,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p .tmp/{reports,coverage,logs,temp,pycache,browser}
 dc=(docker compose -f compose.test.yaml)
 mode="${1:-}"
-if [[ "$mode" == '--live' || "$mode" == '--classification-live' || "$mode" == '--ksr-live' ]]; then
+if [[ "$mode" == '--live' || "$mode" == '--classification-live' || "$mode" == '--ksr-live' || "$mode" == '--supplier-live' ]]; then
     if [[ "$mode" == '--live' ]]; then
         test -f examples/aitim_200_raw.json && test -f data/fixtures/categories_fixture.dump || { echo 'LIVE требует AITIM-200 и approved fixture dump'; exit 1; }
     fi
     docker network inspect ai-shared >/dev/null
-    dc=(docker compose -p product-search-engine-live-tests -f compose.test.yaml -f compose.live-test.yaml)
+    test_project=product-search-engine-live-tests
+    if [[ "$mode" == '--supplier-live' ]]; then
+        test_project=product-search-engine-supplier-live
+    fi
+    dc=(docker compose -p "$test_project" -f compose.test.yaml -f compose.live-test.yaml)
 elif [[ "$mode" == '--identity-load' ]]; then
     test -r .env || { echo 'Для AMQP нужен .env существующего проекта'; exit 1; }
     docker network inspect ai-shared >/dev/null
@@ -33,7 +37,7 @@ networks:
 YAML
     dc=(docker compose -p "product-search-engine-identity-$suffix" -f compose.test.yaml -f "$overlay")
 elif [[ $# -gt 0 && "$mode" != '--catalog-load' ]]; then
-    echo 'Используйте bash scripts/test.sh [--live|--classification-live|--ksr-live|--catalog-load|--identity-load]' >&2; exit 1
+    echo 'Используйте bash scripts/test.sh [--live|--classification-live|--ksr-live|--supplier-live|--catalog-load|--identity-load]' >&2; exit 1
 fi
 cleanup() {
     # Удаляются только временные контейнеры этого test project; volumes не используются.
@@ -49,6 +53,8 @@ if [[ "$mode" == '--classification-live' ]]; then
     "${dc[@]}" run --rm --no-deps tests -m pytest tests/test_classification_live.py -s -ra
 elif [[ "$mode" == '--ksr-live' ]]; then
     "${dc[@]}" run --rm --no-deps tests -m pytest tests/test_ksr.py::test_ksr_live_smoke -s -ra
+elif [[ "$mode" == '--supplier-live' ]]; then
+    "${dc[@]}" run --rm --no-deps tests -m pytest tests/test_supplier_enrichment.py::test_three_supplier_pages_and_shared_models -s -ra
 elif [[ "$mode" == '--live' ]]; then
     "${dc[@]}" run --rm --no-deps tests -m pytest tests/test_catalog_live.py tests/test_catalog_browser.py::test_aitim200_browser_sql_qdrant --junitxml=.tmp/reports/pytest-live-browser.xml -ra
 elif [[ "$mode" == '--catalog-load' ]]; then

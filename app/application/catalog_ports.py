@@ -15,6 +15,14 @@ class FileParser(Protocol):
         ...
 
 
+class SupplierPageReader(Protocol):
+    """Читает только разрешённый документ и возвращает наблюдаемые факты."""
+
+    def fetch(self, url: str) -> dict:
+        """Возвращает вид страницы, происхождение и отдельно извлечённые свойства."""
+        ...
+
+
 class CatalogStore(Protocol):
     """Транзакционный адаптер jobs, истории решений и номенклатуры."""
 

@@ -9,6 +9,7 @@ from app.infrastructure.database import create_db_engine
 from app.infrastructure.inference import SharedInference
 from app.infrastructure.job_queue import JobQueue
 from app.infrastructure.ksr import KsrDirectory
+from app.infrastructure.supplier_pages import SupplierPages
 from app.settings import Settings
 
 
@@ -26,4 +27,5 @@ def build_catalog(settings: Settings | None = None, engine=None) -> CatalogImpor
         JobQueue(settings),
         settings,
         ksr=KsrDirectory(store, index, inference, settings),
+        supplier=SupplierPages(settings) if settings.supplier_allowed_hosts else None,
     )
