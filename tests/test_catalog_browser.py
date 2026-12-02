@@ -204,6 +204,16 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
     auto = service.create_category({"name": "Вторая категория", "reason": "Тест"}, "test", "c2")
     rows = {str(row["id"]): candidate_view(row) for row in service.store.categories()}
     retry = False
+    mock_answer = service.inference.mock_answer
+
+    def recognize(step, values):
+        """Оставляет общий тип и видимую ссылку при неполном распознавании изделия."""
+        reply = mock_answer(step, values)
+        if step == 1 and values["evidence_bundle_json"]["normalized_fields"]["name"] == (
+            "Кабель для проверки"
+        ):
+            reply.update(status="insufficient_evidence", generic_type="кабель", product_type=None)
+        return reply
 
     def choose(fields, answer, emit):
         """Возвращает воспроизводимые варианты и один подтверждённый пробел в дереве."""
@@ -219,12 +229,17 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
         )
 
     monkeypatch.setattr(service.classifier, "select", choose)
+    monkeypatch.setattr(service.inference, "mock_answer", recognize)
     source_path = input_file(
         tmp_path,
         [
-            {"name": "Кабель для проверки", "price": "10"},
+            {
+                "name": "Кабель для проверки",
+                "price": "10",
+                "product_url": "https://example.org/catalog-item",
+            },
             {"name": "Кабель для повтора"},
-            {"name": "Лоток без ветки"},
+            {"name": "Лоток без ветки", "product_url": "javascript:alert(1)"},
             {"name": "Каталог коллекция кабелей"},
             {"name": "Каталог коллекция выключателей"},
         ],
@@ -243,8 +258,13 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(address.replace("127.0.0.1", "pse.test") + "/admin/import?job=" + job)
         assert page.evaluate("isSecureContext") is False
+        source_link = page.get_by_role("link", name="Карточка поставщика")
+        page.get_by_role("button", name="Лоток без ветки", exact=True).click()
+        expect(page.locator("#detail-title")).to_have_text("Лоток без ветки")
+        expect(source_link).to_be_hidden()
         page.get_by_role("button", name="Кабель для проверки", exact=True).click()
-        expect(page.locator("#detail-summary")).to_contain_text("Кабель")
+        expect(page.locator("#detail-summary")).to_have_text("кабель")
+        expect(source_link).to_have_attribute("href", "https://example.org/catalog-item")
         expect(page.locator("#detail-reason")).to_have_text(
             "Недостаточно сведений для выбора подкатегории"
         )
@@ -385,10 +405,24 @@ def test_aggregator_navigation_and_layout(browser_workspace, tmp_path):
         for name, url, label in pages:
             response = page.goto(address + url)
             assert response.ok
+            expect(page.locator('link[rel="icon"]')).to_have_attribute(
+                "href", "/static/favicon.png"
+            )
             expect(page.locator("main")).to_have_count(1)
             expect(page.locator(".sidebar a[aria-current=page]")).to_have_accessible_name(label)
             assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
             if label == "Каталог":
+                icon = page.request.get(address + "/static/favicon.png")
+                assert icon.ok and icon.headers["content-type"] == "image/png"
+                size = page.evaluate(
+                    """async () => {
+                        const image = new Image();
+                        image.src = document.querySelector('link[rel=icon]').href;
+                        await image.decode();
+                        return [image.naturalWidth, image.naturalHeight];
+                    }"""
+                )
+                assert size == [32, 32]
                 page.get_by_role("button", name="Кабель силовой ВВГнг 3×2,5").click()
                 expect(page.locator("#catalog-offers")).to_contain_text("Стендовый поставщик")
                 expect(page.locator("#catalog-category-path")).to_contain_text("Силовые кабели")

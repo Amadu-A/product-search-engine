@@ -189,6 +189,7 @@ function renderItemDetail() {
   $('#detail-title').textContent = detail ? detail.normalized?.normalized_name || 'Без наименования' : 'Выберите позицию';
   $('#detail-technical').hidden = !detail;
   $('#detail-reason').hidden = true;
+  $('#detail-source').hidden = true;
   $('#detail-outcome').hidden = true;
   $('#detail-proposal').hidden = true;
   $('#suggestions').hidden = true;
@@ -200,8 +201,16 @@ function renderItemDetail() {
     .find(run => run.answer_json)?.answer_json ||
     [...detail.decisions].sort((a,b) => b.created_at.localeCompare(a.created_at))
       .find(decision => decision.evidence?.answer_1)?.evidence.answer_1;
-  $('#detail-summary').textContent = [answer?.product_type, answer?.purpose].filter(Boolean).join(' · ') ||
+  $('#detail-summary').textContent = [answer?.product_type || answer?.generic_type, answer?.purpose].filter(Boolean).join(' · ') ||
     (detail.item.status === 'pending' ? 'Ожидает обработки' : 'Тип изделия пока не определён');
+  const sourceUrl = detail.raw?.origin_url;
+  if (sourceUrl && URL.canParse(sourceUrl)) {
+    const url = new URL(sourceUrl);
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
+      $('#detail-source a').href = url.href;
+      $('#detail-source').hidden = false;
+    }
+  }
   const count = Number.isInteger(detail.vlm_requests) ? ` · Вызовы VLM: ${detail.vlm_requests}` : '';
   $('#detail-outcome').textContent = (labels[detail.item.status] || detail.item.status) + count;
   $('#detail-outcome').hidden = false;
