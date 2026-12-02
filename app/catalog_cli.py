@@ -155,21 +155,18 @@ def dispatch_catalog(args, settings) -> dict:
                 )
             },
         )
-        candidates, warnings = service.index.candidates(answer["answer_json"])
-        selected = (
-            service.inference.answer(
-                2, {"answer_1_json": answer["answer_json"], "category_candidates_json": candidates}
-            )
-            if candidates
-            else None
+        selected = service.classifier.select(
+            normalized["fields"], answer["answer_json"], lambda *_: None
         )
+        if selected.technical_failure:
+            raise CatalogError(selected.reason)
         vector = service.inference.embed(["Категория: Электрика"])[0]
         return {
             "mode": "live",
             "answer_1": answer,
-            "answer_2": selected,
+            "answer_2": selected.provenance,
             "dimensions": len(vector),
-            "retrieval_warnings": warnings,
+            "retrieval_warnings": selected.evidence["warnings"],
             "index": service.index.status(),
         }
     raise CatalogError("Неизвестная команда этапа 02")

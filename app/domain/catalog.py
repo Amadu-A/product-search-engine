@@ -157,6 +157,23 @@ def normalized_key(value: object) -> str:
     return re.sub(r"[\s\-]+", "", normalize_text(value) or "").casefold()
 
 
+def category_purpose_key(name: str, source: str) -> tuple[str, str] | None:
+    """Сопоставляет узкие формы «класс для объекта» и «класс объектные»."""
+    parts = re.fullmatch(
+        r"([а-яё]+) (?:для ([а-яё]{9,})|([а-яё]{9,})н(?:ые|ие))",
+        (normalize_text(name) or "").casefold(),
+    )
+    if not parts:
+        return None
+    kind, noun, adjective = parts.groups()
+    base = adjective or re.sub(r"(?:ов|ев)$", "", noun)
+    if len(base) >= 9 and any(
+        word.startswith(base) for word in re.findall(r"[а-яё]+", source.casefold())
+    ):
+        return kind, base
+    return None
+
+
 def supported_candidate(candidate: str | None, fields: dict) -> str | None:
     """Требует буквального подтверждения model candidate в исходном описании/полях."""
     if not candidate:
@@ -174,6 +191,16 @@ def is_bare_identifier(fields: dict) -> bool:
         and re.search(r"\d", name)
         and re.search(r"[A-Za-zА-Яа-я]", name)
     )
+
+
+def category_product_type(answer: dict) -> str | None:
+    """Возвращает известный тип изделия независимо от полноты его идентификации."""
+    if answer["record_kind"] != "product_candidate" or answer["status"] not in {
+        "recognized",
+        "insufficient_evidence",
+    }:
+        return None
+    return answer.get("product_type") or answer.get("generic_type")
 
 
 def raw_type_understanding(fields: dict) -> dict | None:

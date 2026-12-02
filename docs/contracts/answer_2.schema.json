@@ -2,6 +2,12 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "description": "Укажи тип изделия и объект его применения из источника. Объясни, почему путь подходит или почему нужен новый путь либо проверка."
+    },
     "decision": {
       "anyOf": [
         {
@@ -133,11 +139,6 @@
           ]
         }
       ]
-    },
-    "reason": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 240
     },
     "ksr": {
       "type": "object",

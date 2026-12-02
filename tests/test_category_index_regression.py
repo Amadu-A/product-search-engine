@@ -8,6 +8,14 @@ from tests.test_catalog_pipeline import catalog as catalog
 pytestmark = pytest.mark.integration
 
 
+def test_lexical_search_finds_derived_category_before_vector_sync(catalog):
+    """Находит созданную ветку по производной форме, пока Qdrant её не получил."""
+    category = catalog.create_category(
+        {"name": "Водопроводные вводы", "reason": "Фикстура"}, "test", "inlets"
+    )
+    assert category["id"] in catalog.store.lexical_categories({"водопроводы"})
+
+
 def test_alias_move_delete_and_dimension_switch(catalog):
     """Подтверждённые aliases, SQL move/delete и новая размерность отражаются без смены UUID."""
     first = catalog.index.sync()

@@ -344,6 +344,10 @@ class SharedInference:
         if (action == "ksr_only") != bool(values["answer_1_json"].get("ksr_only")):
             raise ValueError("Выбранное действие недоступно в этом режиме")
         candidates = {str(row["category_id"]): row for row in values["category_candidates_json"]}
+        parents = {
+            str(row["category_id"]): row
+            for row in values["answer_1_json"].get("category_parents", [])
+        }
         for field in ("category_id", "fallback_id", "parent_id", "suggested_id"):
             identifier = decision.get(field)
             if identifier is None:
@@ -352,8 +356,12 @@ class SharedInference:
                 key = str(UUID(identifier))
             except ValueError as error:
                 raise ValueError("Некорректный UUID категории") from error
-            category = candidates.get(key)
-            if not category or (field != "parent_id" and not category.get("is_assignable", True)):
+            category = (parents if field == "parent_id" else candidates).get(key)
+            if (
+                not category
+                or not category.get("is_active", True)
+                or (field != "parent_id" and not category.get("is_assignable", True))
+            ):
                 raise ValueError("UUID категории недоступен для указанного действия")
             decision[field] = key
 

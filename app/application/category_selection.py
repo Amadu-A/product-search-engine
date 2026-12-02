@@ -1,10 +1,11 @@
 # app/application/category_selection.py
 """Одношаговый выбор категории и чтение исторических предложений."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from app.application.catalog_ports import CatalogStore, CategorySearch, Understanding
+from app.application.catalog_ports import CategorySearch, Understanding
 from app.domain.catalog import (
     DependencyUnavailable,
     InvalidModelOutput,
@@ -14,6 +15,23 @@ from app.domain.catalog import (
 from app.domain.resource_matching import resolve_ksr
 
 Event = Callable[[str, str, dict], None]
+
+
+def category_understanding(name: str, answer: dict) -> dict:
+    """При совпадении общего типа с сокращением учитывает следующее слово исходного имени."""
+    short_form = re.search(r"\b([^\W\d_]{2,8})\.\s+([^\W\d_]{4,})(?=\s|$)", name)
+    if not short_form or (answer.get("generic_type") or "").casefold() != short_form[1].casefold():
+        return answer
+    qualifier, word = short_form.groups()
+    return {
+        **answer,
+        "product_type": word,
+        "generic_type": word,
+        "reason": (
+            f"В исходном сочетании «{qualifier}. {word}» тип указан после сокращения. "
+            "Сверь главное слово с остальными исходными сведениями."
+        ),
+    }
 
 
 def candidate_view(row: dict) -> dict:
@@ -105,18 +123,25 @@ class CategorySelection:
 class CategoryClassifier:
     """Принимает одно окончательное решение по каталогу и КСР."""
 
-    def __init__(
-        self, store: CatalogStore, index: CategorySearch, inference: Understanding, ksr=None
-    ):
+    def __init__(self, index: CategorySearch, inference: Understanding, ksr=None):
         """Переиспользует существующие адаптеры SQL, поиска и модели."""
-        self.store, self.index, self.inference, self.ksr = store, index, inference, ksr
+        self.index, self.inference, self.ksr = index, inference, ksr
 
     def select(self, fields: dict, answer: dict, emit: Event) -> CategorySelection:
         """Передаёт компактный контекст модели и проверяет решение без смыслового повтора."""
+        answer = category_understanding(fields["name"], answer)
         candidates, warnings = self.index.candidates({**answer, "source_name": fields["name"]})
-        candidates = [c for c in candidates if not approved_category_exclusion(fields["name"], c)]
+        parents = [
+            c
+            for c in self.index.parent_candidates(candidates)
+            if not approved_category_exclusion(fields["name"], c)
+        ]
+        candidates = [
+            c
+            for c in candidates
+            if c["is_assignable"] and not approved_category_exclusion(fields["name"], c)
+        ]
         context = self.ksr.candidates(fields, answer) if self.ksr else {}
-        roots = self.store.category_roots()
         result = CategorySelection(candidates=candidates, evidence={"warnings": warnings})
         emit(
             "classification.candidates",
@@ -128,12 +153,12 @@ class CategoryClassifier:
         )
         values = {
             "answer_1_json": {
-                **answer,
                 "source_product_name": fields["name"],
                 "source_characteristics": fields.get("technical_characteristics"),
                 "source_unit": fields.get("unit"),
+                **answer,
                 "ksr_candidates": context,
-                "existing_roots": roots,
+                "category_parents": parents,
             },
             "category_candidates_json": candidates,
         }
@@ -151,7 +176,10 @@ class CategoryClassifier:
         result.reason = reply["reason"]
         result.ksr = resolve_ksr(context, reply, fields, answer)
         result.evidence.update(
-            action=action, ksr=reply["ksr"], inference_issues=result.provenance.get("attempts", [])
+            action=action,
+            answer_2=reply,
+            ksr=reply["ksr"],
+            inference_issues=result.provenance.get("attempts", []),
         )
         if action == "needs_review":
             result.unresolved = decision["cause"] == "uncertain"

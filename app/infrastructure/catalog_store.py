@@ -75,15 +75,6 @@ class CatalogStore:
         with self.transaction() as unit:
             return self._category_rows(unit)
 
-    def category_roots(self) -> list[dict]:
-        """Читает главные разделы для защиты от создания параллельной ветки."""
-        with self.readonly() as unit:
-            return [
-                {"category_id": str(row["id"]), "name": row["name"]}
-                for row in unit.all("categories", parent_id=None, is_active=True)
-                if row["review_status"] != "deprecated"
-            ]
-
     def index_snapshot(self) -> tuple[int, list[dict]]:
         """Согласованно читает SQL-дерево и outbox revision до сетевых вызовов."""
         with self.engine.connect().execution_options(
@@ -157,11 +148,15 @@ class CatalogStore:
 
     def lexical_categories(self, tokens: set[str], limit: int = 20) -> list[str]:
         """Использует полнотекстовые индексы имён и алиасов без обхода дерева."""
-        words = sorted(tokens)[:24]
+        words = sorted(word for word in tokens if word.isalnum())[:24]
         if not words:
             return []
+        # Длинные основы находят производные слова, например «водопровод» и «водопроводный».
+        terms = " | ".join(
+            f"{word}:*" if len(word) >= 8 and word.isalpha() else word for word in words
+        )
         query = sa.text("""
-            WITH input AS (SELECT websearch_to_tsquery('russian', :terms) AS term),
+            WITH input AS (SELECT to_tsquery('russian', :terms) AS term),
             matches AS (
                 SELECT id, ts_rank(to_tsvector('russian',name),term) AS rank
                 FROM categories CROSS JOIN input
@@ -176,8 +171,7 @@ class CatalogStore:
         """)
         with self.engine.connect() as connection:
             return [
-                str(row[0])
-                for row in connection.execute(query, {"terms": " OR ".join(words), "limit": limit})
+                str(row[0]) for row in connection.execute(query, {"terms": terms, "limit": limit})
             ]
 
     @contextmanager
@@ -406,18 +400,27 @@ class CatalogSession:
         ]["id"]
 
     def best_understanding(self, normalized_id, mock: bool) -> dict | None:
-        """Выбирает ранее проверенное распознавание неизменяемой нормализованной строки."""
+        """Переиспользует распознавание, включая частично определённый тип товара."""
         answers = self.table("product_understandings")
         mode = answers.c.model_revision.startswith("mock")
+        recognized = answers.c.status == "recognized"
+        partial = sa.and_(
+            answers.c.status == "insufficient_evidence",
+            answers.c.answer_json["record_kind"].astext == "product_candidate",
+            sa.or_(
+                answers.c.answer_json["product_type"].astext != "",
+                answers.c.answer_json["generic_type"].astext != "",
+            ),
+        )
         statement = (
             sa.select(answers)
             .where(
                 answers.c.normalized_record_id == normalized_id,
-                answers.c.status == "recognized",
+                sa.or_(recognized, partial),
                 answers.c.answer_json.is_not(None),
                 mode if mock else ~mode,
             )
-            .order_by(answers.c.created_at.desc(), answers.c.id)
+            .order_by(recognized.desc(), answers.c.created_at.desc(), answers.c.id)
             .limit(1)
         )
         row = self.connection.execute(statement).mappings().first()
@@ -1355,7 +1358,12 @@ class CatalogSession:
         self, proposal, fields, answer, selected, revision, daily_limit, *, allow_branch=False
     ):
         """Добавляет устойчивую подкатегорию под блокировкой дерева или находит её дубль."""
-        from app.domain.catalog import approved_category_exclusion, normalize_text, normalized_key
+        from app.domain.catalog import (
+            approved_category_exclusion,
+            category_purpose_key,
+            normalize_text,
+            normalized_key,
+        )
         from app.domain.product_identity import identity_profile, literal, source_features
 
         name = normalize_text(proposal["name"])
@@ -1436,6 +1444,29 @@ class CatalogSession:
             )
         if aliases_found:
             return None, "Синоним совпадает с несколькими категориями"
+        source = f"{fields['name']} {answer.get('purpose') or ''}"
+        purpose_key = category_purpose_key(name, source)
+        if purpose_key:
+            variants = [
+                sibling["id"]
+                for sibling in siblings
+                if sibling["is_active"]
+                and sibling["review_status"] != "deprecated"
+                and category_purpose_key(sibling["name"], source) == purpose_key
+            ]
+            generated = self.connection.scalars(
+                sa.select(origins.c.category_id).where(
+                    origins.c.category_id.in_(variants),
+                    origins.c.origin.in_(["automatic", "ksr"]),
+                )
+            ).all()
+            if len(generated) == 1:
+                return (
+                    self.assignable_path(generated[0], allow_parent=allow_branch),
+                    "Переиспользована категория с тем же типом и объектом применения",
+                )
+            if generated:
+                return None, "Вариант названия совпадает с несколькими категориями"
         if parent_id and len(parent["path_ids"]) >= 4:
             return None, "Превышена допустимая глубина"
         origin_filter = categories.c.parent_id.is_not_distinct_from(parent_id)

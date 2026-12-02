@@ -10,13 +10,16 @@ import pytest
 
 from app.application.category_selection import (
     candidate_view,
+    category_understanding,
     suggested_category_ids,
 )
 from app.domain.catalog import (
     DependencyUnavailable,
     InvalidModelOutput,
     approved_category_exclusion,
+    category_purpose_key,
 )
+from app.domain.product_identity import identity_profile
 from app.infrastructure.inference import SharedInference
 from app.settings import Settings
 from tests.test_catalog_pipeline import catalog as catalog
@@ -102,6 +105,45 @@ def test_answer2_output_diagnostics(case, code):
     assert failure.value.code == code
 
 
+def test_answer2_parent_role_does_not_authorize_assignment():
+    """Один UUID можно предложить для расширения, сохранив отдельную проверку назначения."""
+    parent = "bb683614-e371-4c1a-863e-7d54daf75a40"
+    foreign = "6a6940d0-763c-4573-a90e-5c52f7699fe5"
+    values = {
+        "answer_1_json": {"category_parents": [{"category_id": parent, "is_assignable": False}]},
+        "category_candidates_json": [{"category_id": foreign}],
+    }
+    create = {"action": "create_subcategory", "parent_id": parent, "path": ["Общий тип"]}
+    SharedInference.validate_selection(values, create)
+    for decision in (
+        {"action": "assign_existing", "category_id": parent},
+        {**create, "parent_id": foreign},
+        {**create, "fallback_id": parent},
+        {"action": "needs_review", "suggested_id": parent},
+    ):
+        with pytest.raises(ValueError, match="UUID категории"):
+            SharedInference.validate_selection(values, decision)
+
+
+def test_classification_uses_kind_after_title_abbreviation():
+    """Уточнение заголовка влияет на поиск категории и сохраняет исходный answer_1."""
+    original = {"generic_type": "Реверс", "product_type": "Реверс для привода"}
+    view = category_understanding("Реверс. привод РП12", original)
+    assert view["product_type"] == view["generic_type"] == "привод"
+    assert original["product_type"] == "Реверс для привода"
+    assert category_understanding("Реверс для привода", original) is original
+
+
+def test_category_purpose_variants_need_source_support():
+    """Учитывает грамматическую форму только при том же подтверждённом объекте применения."""
+    source = "Чехол для противогаза"
+    expected = ("чехлы", "противогаз")
+    assert category_purpose_key("Чехлы для противогазов", source) == expected
+    assert category_purpose_key("Чехлы противогазные", source) == expected
+    assert category_purpose_key("Чехлы для респираторов", source) is None
+    assert category_purpose_key("Чехлы магнитные", "Чехол для магнитов") is None
+
+
 @pytest.mark.integration
 def test_selected_broader_assigns_without_optional_fields(catalog, tmp_path):
     """Реальные SQL-решение и Product получают категорию при broader без цены или MPN."""
@@ -119,6 +161,29 @@ def test_selected_broader_assigns_without_optional_fields(catalog, tmp_path):
         assert decision["status"] == "approved" and decision["decided_by"] == "system"
         assert decision["selection_type"] == "broader"
         assert decision["evidence"]["mode"] == "mock"
+
+
+@pytest.mark.integration
+def test_ambiguous_product_matching_still_classifies(catalog, tmp_path):
+    """Два подтверждаемых совпадения оставляют самостоятельную карточку без ключа слияния."""
+    fields = {"name": "Кабель СТД-200", "brand": "Стенд", "mpn": "СТД-200"}
+    catalog.create_category({"name": "Кабели", "reason": "Фикстура"}, "test", "cables")
+    catalog.index.sync()
+    profile = identity_profile(fields)
+    with catalog.store.transaction() as unit:
+        existing = [unit.add("products", canonical_name=fields["name"])["id"] for _ in range(2)]
+        for product in existing:
+            unit.remember_identity(product, profile)
+    job = run_import(catalog, input_file(tmp_path, [fields]))
+    item = catalog.report(job)["items"][0]
+    detail = catalog.item_detail(item["id"])
+    assert item["status"] == "assigned"
+    assert UUID(item["product_id"]) not in existing
+    assert detail["matches"][-1]["evidence"]["identity"]["reason"] == "multiple_proven"
+    assert detail["decisions"][-1]["evidence"]["answer_2"]
+    with catalog.store.transaction() as unit:
+        assert not unit.all("product_identity_keys", product_id=UUID(item["product_id"]))
+        assert all(unit.get("products", product)["category_id"] is None for product in existing)
 
 
 @pytest.mark.integration
@@ -352,11 +417,13 @@ def test_single_answer_creates_root_and_subcategory_without_ksr(catalog, tmp_pat
 @pytest.mark.integration
 def test_existing_deep_category_and_creation_limit(catalog, tmp_path, monkeypatch):
     """Глубокий действующий узел назначается, образование новой пятой ступени отклоняется."""
-    parent = None
+    parent = anchor = None
     for name in ("Связь", "Монтаж связи", "Комплектующие связи", "Серверные узлы"):
         parent = catalog.create_category(
             {"name": name, "parent_id": parent, "reason": "Фикстура"}, "test", name
         )["id"]
+        if name == "Комплектующие связи":
+            anchor = parent
     with catalog.store.transaction() as unit:
         legacy = unit.add(
             "categories",
@@ -388,8 +455,8 @@ def test_existing_deep_category_and_creation_limit(catalog, tmp_path, monkeypatc
             if "шасси" in name
             else {
                 "action": "create_subcategory",
-                "parent_id": parent,
-                "path": ["Серверные стойки 19″"],
+                "parent_id": anchor,
+                "path": ["Серверные узлы", "Серверные стойки 19″"],
                 "fallback_id": parent,
             }
         )
@@ -409,7 +476,7 @@ def test_existing_deep_category_and_creation_limit(catalog, tmp_path, monkeypatc
     first, second = catalog.report(job)["items"]
     assert first["category_id"] == str(legacy) and second["category_id"] == parent
     detail = catalog.item_detail(UUID(second["id"]))
-    assert detail["classification_proposal"]["path"] == ["Серверные стойки 19″"]
+    assert detail["classification_proposal"]["path"] == ["Серверные узлы", "Серверные стойки 19″"]
     assert detail["vlm_requests"] == 2
     assert all(row["name"] != "Серверные стойки 19″" for row in catalog.store.categories())
 

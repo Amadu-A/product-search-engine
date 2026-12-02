@@ -32,6 +32,7 @@ from app.domain.catalog import (
     InputRow,
     InvalidModelOutput,
     approved_category_exclusion,
+    category_product_type,
     evidence_bundle,
     fingerprint,
     is_bare_identifier,
@@ -63,7 +64,7 @@ class CatalogImport:
         self.store, self.parser, self.inference = store, parser, inference
         self.index, self.queue, self.settings = index, queue, settings
         self.ksr = ksr
-        self.classifier = CategoryClassifier(store, index, inference, ksr)
+        self.classifier = CategoryClassifier(index, inference, ksr)
 
     def upload(
         self,
@@ -645,12 +646,8 @@ class CatalogImport:
             if answer is None:
                 raise
             usage["understanding_origin"] = "raw_name"
-        if (
-            answer["status"] != "recognized"
-            or answer["record_kind"] != "product_candidate"
-            or not answer["product_type"]
-            or is_bare_identifier(fields)
-        ):
+        product_type = category_product_type(answer)
+        if not product_type or is_bare_identifier(fields):
             status = (
                 "not_product"
                 if answer["record_kind"] in {"category_listing", "other"}
@@ -690,32 +687,18 @@ class CatalogImport:
                 identity = {"decision": "uncertain", "reason": "manual_rejection", "candidates": []}
             if product and self.keep_archived_product(unit, item, product["id"]):
                 return
-            if not product and identity.get("reason") == "multiple_proven":
-                unit.add(
-                    "product_match_decisions",
-                    normalized_record_id=norm["id"],
-                    stage="after_understanding",
-                    method="existing_duplicate_candidates",
-                    status="unresolved",
-                    evidence={
-                        "understanding_id": usage.get("understanding_id"),
-                        "identity": identity,
-                    },
-                    candidate_product_ids=[entry["product_id"] for entry in identity["candidates"]],
-                )
-                self.finish_item(unit, item, "needs_review")
-                return
             reused = product is not None
             if product is None:
                 product = self.create_provisional(
                     unit,
                     item,
                     fields,
-                    answer,
+                    {**answer, "product_type": product_type},
                     profile,
                     understanding_id=usage.get("understanding_id"),
+                    identity_deferred=identity["reason"] == "multiple_proven",
                 )
-            else:
+            elif not product["attributes"].get("identity_deferred"):
                 unit.remember_identity(product["id"], profile)
             unit.add(
                 "product_match_decisions",
@@ -833,12 +816,8 @@ class CatalogImport:
         """Выбирает категорию по утверждённым данным или VLM, независимо от Product."""
         product_id = product["id"] if product else None
         fields = norm["attributes"]["fields"]
-        if (
-            answer["status"] != "recognized"
-            or answer["record_kind"] != "product_candidate"
-            or not answer["product_type"]
-            or is_bare_identifier(fields)
-        ):
+        product_type = category_product_type(answer)
+        if not product_type or is_bare_identifier(fields):
             with self.store.transaction() as unit:
                 status = (
                     "not_product"
@@ -847,6 +826,7 @@ class CatalogImport:
                 )
                 self.finish_item(unit, item, status, product_id=product_id)
             return
+        answer = {**answer, "product_type": product_type}
         if self.assign_existing(
             item, norm, product_id, fields, answer, understanding_id=usage.get("understanding_id")
         ):
@@ -1081,6 +1061,7 @@ class CatalogImport:
         profile: dict | None = None,
         *,
         understanding_id=None,
+        identity_deferred=False,
     ) -> dict:
         """Создаёт самостоятельный Product и сохраняет задание создания для отчёта."""
         if not fields.get("name"):
@@ -1094,9 +1075,11 @@ class CatalogImport:
                 "identity_fields": {k: fields.get(k) for k in ("unit", "quantity")},
                 "understanding_id": understanding_id,
                 "created_in_job_id": str(item["job_id"]),
+                **({"identity_deferred": True} if identity_deferred else {}),
             },
         )
-        unit.remember_identity(product["id"], profile or identity_profile(fields, answer))
+        if not identity_deferred:
+            unit.remember_identity(product["id"], profile or identity_profile(fields, answer))
         return product
 
     def ensure_assignment_product(self, unit, item, product_id, answer=None, understanding_id=None):

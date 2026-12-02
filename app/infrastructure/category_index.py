@@ -399,3 +399,20 @@ class CategoryIndex:
             )
         )[:24]
         return [candidate_view(by_id[key]) for key in related], warnings
+
+    def parent_candidates(self, candidates: list[dict]) -> list[dict]:
+        """Собирает главные разделы и подходящих по глубине предков из SQL-проекции."""
+        by_id, children = self.search_projection()
+        identifiers = dict.fromkeys(
+            [
+                *children.get("None", ()),
+                *(key for category in candidates for key in category["path_ids"]),
+            ]
+        )
+        return [
+            candidate_view(by_id[key])
+            for key in identifiers
+            if key in by_id
+            and len(by_id[key]["path_ids"]) < 4
+            and all(parent in by_id for parent in by_id[key]["path_ids"])
+        ]
