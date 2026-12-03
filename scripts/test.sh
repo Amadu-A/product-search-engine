@@ -39,9 +39,29 @@ YAML
 elif [[ $# -gt 0 && "$mode" != '--catalog-load' ]]; then
     echo 'Используйте bash scripts/test.sh [--live|--classification-live|--ksr-live|--supplier-live|--catalog-load|--identity-load]' >&2; exit 1
 fi
+test_network_overlay=''
+if [[ -n "${PRODUCT_SEARCH_TEST_SUBNET:-}" ]]; then
+    # Только для согласованного свободного диапазона на хосте с исчерпанным пулом Docker.
+    if [[ ! "$PRODUCT_SEARCH_TEST_SUBNET" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+        echo 'PRODUCT_SEARCH_TEST_SUBNET должен содержать свободную подсеть IPv4 в формате CIDR' >&2
+        exit 1
+    fi
+    test_network_overlay="$(mktemp .tmp/temp/test-network-XXXXXXXX.yaml)"
+    cat > "$test_network_overlay" <<YAML
+networks:
+  test:
+    ipam:
+      config:
+        - subnet: "$PRODUCT_SEARCH_TEST_SUBNET"
+YAML
+    dc+=(-f "$test_network_overlay")
+fi
 cleanup() {
     # Удаляются только временные контейнеры этого test project; volumes не используются.
-    "${dc[@]}" down
+    "${dc[@]}" down || return
+    if [[ -n "$test_network_overlay" ]]; then
+        rm -f -- "$test_network_overlay"
+    fi
 }
 trap cleanup EXIT
 "${dc[@]}" config --quiet

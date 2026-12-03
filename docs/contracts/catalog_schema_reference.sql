@@ -295,6 +295,7 @@ CREATE INDEX ix_taxonomy_outbox_pending ON taxonomy_index_outbox(next_attempt_at
 CREATE TABLE taxonomy_index_state (
     id smallint PRIMARY KEY CHECK(id=1),
     collection_alias text NOT NULL, collection_name text,
+    previous_collection_name text, building_collection_name text, indexed_revision bigint,
     embedding_model_revision text, document_version text,
     embedding_dimensions int NOT NULL CHECK(embedding_dimensions > 0),
     taxonomy_fingerprint char(64), last_successful_reconciliation timestamptz,
@@ -302,5 +303,6 @@ CREATE TABLE taxonomy_index_state (
     status text NOT NULL DEFAULT 'uninitialized'
         CHECK(status IN ('uninitialized','syncing','ready','stale','error'))
 );
--- Требуются PostgreSQL-триггеры категорий/алиасов + idempotent worker;
+-- PostgreSQL-триггеры фиксируют изменения категорий и алиасов.
+-- Миграция 0012 сериализует вставки outbox до выделения sequence ID.
 -- триггеры/функции реализует Alembic по ТЗ, а не вручную этим reference SQL.

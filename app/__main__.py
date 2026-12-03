@@ -75,6 +75,13 @@ def parser() -> argparse.ArgumentParser:
             modes.add_argument("--apply", action="store_true")
             modes.add_argument("--dry-run", action="store_true")
             extra.add_argument("--force", action="store_true")
+    cleanup_index = commands.add_parser(
+        "taxonomy-index-cleanup", help="План очистки неиспользуемых поколений категорий"
+    )
+    cleanup_index.add_argument("--apply", action="store_true")
+    cleanup_index.add_argument("--expected-sha256")
+    cleanup_index.add_argument("--keep", action="append", default=[])
+    cleanup_index.add_argument("--limit", type=int, default=25)
     report = commands.add_parser("import-report")
     report.add_argument("--job-id", required=True)
     report.add_argument("--summary", action="store_true")
@@ -175,6 +182,7 @@ def dispatch(args: argparse.Namespace, settings: Settings) -> dict:
         "review-item",
         "create-category",
         "taxonomy-index-status",
+        "taxonomy-index-cleanup",
         "infrastructure-check",
         "taxonomy-change",
         "taxonomy-change-apply",

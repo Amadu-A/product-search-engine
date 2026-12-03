@@ -13,6 +13,7 @@ from app.application.category_selection import (
     category_understanding,
     suggested_category_ids,
 )
+from app.application.taxonomy_review import TaxonomyReview
 from app.domain.catalog import (
     DependencyUnavailable,
     InvalidModelOutput,
@@ -373,8 +374,42 @@ def test_review_suggestions_use_only_compared_and_not_rejected_categories():
 
 
 @pytest.mark.integration
-def test_single_answer_creates_root_and_subcategory_without_ksr(catalog, tmp_path, monkeypatch):
+def test_cross_branch_audit_reports_homonyms_and_aliases_without_writes(catalog):
+    """Совпадения разных веток возвращаются оператору с полными путями."""
+    parents = [row for row in catalog.store.categories() if not row["parent_id"]][:2]
+    assert len(parents) == 2
+    ids = [
+        catalog.create_category(
+            {"name": name, "parent_id": str(parent["id"]), "reason": "Фикстура"},
+            "test",
+            "same-label:" + name,
+        )["id"]
+        for parent, name in zip(parents, ("Крепления опор", "Держатели опор"), strict=True)
+    ]
+    with catalog.store.transaction() as unit:
+        unit.add(
+            "category_aliases",
+            category_id=UUID(ids[1]),
+            alias="Крепления опор",
+            normalized_alias="крепленияопор",
+            status="approved",
+            approved_by="test",
+        )
+    before = catalog.store.categories()
+    report = TaxonomyReview(catalog.store).singletons()
+    assert report["mutated"] is False
+    entry = next(row for row in report["cross_branch_candidates"] if row["term"] == "крепленияопор")
+    assert entry["requires_review"] and {row["id"] for row in entry["categories"]} == set(ids)
+    assert catalog.store.categories() == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("expand", [True, False])
+def test_single_answer_creates_root_and_subcategory_without_ksr(
+    catalog, tmp_path, monkeypatch, expand
+):
     """Два товара переиспользуют один устойчивый путь, название с цифрами допустимо."""
+    catalog.settings.taxonomy_auto_branch_enabled = expand
     original = catalog.inference.mock_answer
 
     def answer(step, values):
@@ -404,10 +439,12 @@ def test_single_answer_creates_root_and_subcategory_without_ksr(catalog, tmp_pat
         ),
     )
     rows = catalog.report(job)["items"]
-    assert rows[0]["category_id"] == rows[1]["category_id"] and rows[0]["category_id"]
+    assert rows[0]["category_id"] == rows[1]["category_id"]
+    assert bool(rows[0]["category_id"]) is expand
+    assert all(row["status"] == ("assigned" if expand else "needs_review") for row in rows)
     assert rows[0]["product_id"] != rows[1]["product_id"]
     with catalog.store.transaction() as unit:
-        assert len(unit.all("category_origins", origin="automatic")) == 2
+        assert len(unit.all("category_origins", origin="automatic")) == (2 if expand else 0)
         for record in (*unit.all("classification_decisions"), *unit.all("product_match_decisions")):
             evidence = record["evidence"]
             assert "answer_1" not in evidence

@@ -44,11 +44,11 @@ TERMINAL_JOBS = {"completed", "completed_with_issues", "failed", "canceled"}
 NORMALIZER_VERSION = "catalog_normalizer_v1"
 
 
-def item_counters(items: list[dict]) -> dict:
-    """Считает реальные terminal позиции одинаково для job и каждого SourceRun файла."""
+def item_counters(status_counts: dict[str, int]) -> dict:
+    """Переводит агрегированные по статусу строки в счётчики SourceRun."""
     result = {
-        "total_count": len(items),
-        "processed_count": sum(i["status"] in TERMINAL_ITEMS for i in items),
+        "total_count": sum(status_counts.values()),
+        "processed_count": sum(status_counts.get(status, 0) for status in TERMINAL_ITEMS),
     }
     for field_name, statuses in {
         "assigned_count": {"assigned"},
@@ -56,7 +56,7 @@ def item_counters(items: list[dict]) -> dict:
         "taxonomy_gap_count": {"taxonomy_gap"},
         "error_count": {"error", "invalid_record"},
     }.items():
-        result[field_name] = sum(i["status"] in statuses for i in items)
+        result[field_name] = sum(status_counts.get(status, 0) for status in statuses)
     return result
 
 

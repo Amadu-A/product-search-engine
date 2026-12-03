@@ -55,6 +55,8 @@ from app.domain.catalog import (
 from app.domain.product_identity import identity_conflicts, identity_key, identity_profile
 from app.domain.resource_matching import resolve_ksr
 
+PROVISIONAL_MATCH = "new_provisional_no_identity_merge"
+
 
 class CatalogImport:
     """Один pipeline независимо от вызывающего транспорта; каждый checkpoint durable."""
@@ -104,7 +106,8 @@ class CatalogImport:
                     file_id = uuid4()
                     target = folder / (str(file_id) + Path(name).suffix.lower())
                     shutil.copyfile(path, target)
-                    checksum = hashlib.sha256(target.read_bytes()).hexdigest()
+                    with target.open("rb") as stream:
+                        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
                     preview = self.preview_data(parsed)
                     unit.add(
                         "ingest_job_files",
@@ -208,7 +211,9 @@ class CatalogImport:
         path = Path(file["storage_key"]).resolve()
         if not path.is_relative_to(self.settings.upload_dir.resolve()) or not path.is_file():
             raise CatalogError("Исходный файл недоступен; повторно загрузите его")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != file["content_sha256"]:
+        with path.open("rb") as stream:
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        if checksum != file["content_sha256"]:
             raise CatalogError("Контрольная сумма исходного файла изменилась")
         return self.parser.parse(
             path, file["original_filename"], options if options is not None else file["mapping"]
@@ -368,7 +373,7 @@ class CatalogImport:
         offer_key = raw["source_key"]
         if seller:
             offer_key += ":seller:" + fingerprint([fields["seller"], fields["seller_inn"]])[:24]
-        offer = unit.unique(
+        offer, is_new = unit.find_or_create(
             "offers",
             {"source_id": source["id"], "source_offer_key": offer_key},
             seller_id=seller["id"] if seller else None,
@@ -376,6 +381,31 @@ class CatalogImport:
             sale_unit=fields["unit"],
             last_seen_at=datetime.now(UTC),
         )
+        issues = norm["issues"]
+        if not is_new:
+            conflicts = identity_conflicts(unit.offer_identity(offer), identity_profile(fields))
+            if conflicts:
+                if unit.all("price_observations", offer_id=offer["id"], raw_record_id=raw["id"]):
+                    return
+                offer = unit.unique(
+                    "offers",
+                    {
+                        "source_id": source["id"],
+                        "source_offer_key": offer_key + ":conflict:" + str(raw["id"]),
+                    },
+                    seller_id=seller["id"] if seller else None,
+                    origin_url=fields["product_url"],
+                    sale_unit=fields["unit"],
+                    last_seen_at=datetime.now(UTC),
+                )
+                issues = [
+                    *issues,
+                    {
+                        "code": "source_offer_identity_conflict",
+                        "message": "Исходный ключ предложения повторён у другого исполнения",
+                        "fields": conflicts,
+                    },
+                ]
         unit.unique(
             "price_observations",
             {"offer_id": offer["id"], "raw_record_id": raw["id"]},
@@ -388,13 +418,14 @@ class CatalogImport:
             quality_status="invalid"
             if any(i["code"] == "invalid_price" for i in norm["issues"])
             else "unverified",
-            issues=norm["issues"],
+            issues=issues,
         )
 
     def source_status(self, unit, job_id, status: str) -> None:
         """Фиксирует SourceRun каждого файла с его собственными counters, отдельно от job."""
+        counters = unit.source_item_counters(UUID(str(job_id)))
+        empty = item_counters({})
         for link in unit.all("ingest_job_source_runs", job_id=UUID(str(job_id))):
-            items = unit.all("ingest_job_items", job_id=UUID(str(job_id)), file_id=link["file_id"])
             unit.update(
                 "source_runs",
                 link["source_run_id"],
@@ -402,7 +433,7 @@ class CatalogImport:
                 finished_at=datetime.now(UTC)
                 if status in {"completed", "cancelled", "failed"}
                 else None,
-                counters=item_counters(items),
+                counters=counters.get(link["file_id"], empty),
             )
 
     def process(self, job_id: str) -> None:
@@ -434,18 +465,7 @@ class CatalogImport:
             return
         with self.store.transaction() as unit:
             self.source_status(unit, job_id, "running")
-            items = sorted(
-                unit.all("ingest_job_items", job_id=job["id"]),
-                key=lambda i: (str(i["file_id"]), i["item_position"]),
-            )
-        pending = [item for item in items if item["status"] not in TERMINAL_ITEMS]
-        size = self.settings.import_item_concurrency
-        with ThreadPoolExecutor(max_workers=size) as pool:
-            for start in range(0, len(pending), size):
-                with self.store.transaction() as unit:
-                    if unit.get("ingest_jobs", job_id)["cancel_requested"]:
-                        break
-                list(pool.map(self.process_checkpoint, pending[start : start + size]))
+        self.process_pending(job["id"])
         with self.store.transaction() as unit:
             counts = unit.refresh_counts(UUID(str(job_id)))
             job = unit.get("ingest_jobs", job_id, lock=True)
@@ -469,6 +489,23 @@ class CatalogImport:
                 "Импорт остановлен, прогресс сохранён" if canceled else "Обработка завершена",
                 data=counts,
             )
+
+    def process_pending(self, job_id: UUID) -> None:
+        """Берёт только одну порцию незавершённых строк с сохранением исходного порядка."""
+        cursor = None
+        size = self.settings.import_item_concurrency
+        with ThreadPoolExecutor(max_workers=size) as pool:
+            while True:
+                with self.store.transaction() as unit:
+                    pending = unit.pending_items(job_id, cursor)
+                if not pending:
+                    return
+                for start in range(0, len(pending), size):
+                    with self.store.transaction() as unit:
+                        if unit.get("ingest_jobs", job_id)["cancel_requested"]:
+                            return
+                    list(pool.map(self.process_checkpoint, pending[start : start + size]))
+                cursor = (pending[-1]["file_id"], pending[-1]["item_position"])
 
     def process_checkpoint(self, current: dict) -> None:
         """Завершает одну позицию под прежней блокировкой исходника."""
@@ -771,16 +808,14 @@ class CatalogImport:
                 if identity_key(fast_profile):
                     unit.freeze_taxonomy()
                     product, fast_evidence = unit.find_identity_product(fast_profile, rejected_ids)
-            if product and not reclassify:
+            if product and not reclassify and fast_evidence.get("candidates"):
                 unit.freeze_taxonomy()
                 unit.add(
                     "product_match_decisions",
                     normalized_record_id=norm["id"],
                     product_id=product["id"],
                     stage="fast_identifiers",
-                    method="confirmed_issuer_mpn"
-                    if fast_evidence.get("candidates")
-                    else "existing_record",
+                    method="confirmed_issuer_mpn",
                     status="confirmed",
                     evidence={"identity": fast_evidence},
                 )
@@ -851,17 +886,43 @@ class CatalogImport:
                 d
                 for d in matches
                 if d["product_id"]
-                and d["status"] in {"candidate", "confirmed"}
+                and self.is_record_link(d)
                 and d["product_id"] not in rejected_ids
             ]
             method = "existing_record"
             identity = {"decision": "same", "reason": "existing_record", "candidates": []}
+            proven = product is not None and (
+                bool(fast_evidence.get("candidates"))
+                or any(
+                    d["product_id"] == product["id"] and d["status"] == "confirmed" for d in matches
+                )
+            )
+            if product and not proven:
+                method = PROVISIONAL_MATCH
+                identity = {
+                    "decision": "uncertain",
+                    "reason": "same_record_provisional",
+                    "candidates": [],
+                }
             if not product and previous:
                 saved = max(previous, key=lambda d: d["created_at"])
-                product = unit.get("products", saved["product_id"])
+                known = unit.get("products", saved["product_id"])
+                if saved["status"] == "confirmed" or not identity_conflicts(
+                    unit.product_profile(known), profile
+                ):
+                    product = known
+                    proven = saved["status"] == "confirmed"
+                    if not proven:
+                        method = PROVISIONAL_MATCH
+                        identity = {
+                            "decision": "uncertain",
+                            "reason": "same_record_provisional",
+                            "candidates": [],
+                        }
             if not product and None not in rejected_ids:
                 product, identity = unit.find_identity_product(profile, rejected_ids)
                 method = "source_identity"
+                proven = product is not None
             elif not product:
                 identity = {"decision": "uncertain", "reason": "manual_rejection", "candidates": []}
             if product and self.keep_archived_product(unit, item, product["id"]):
@@ -879,7 +940,6 @@ class CatalogImport:
                     usage["supplier"]["reason"],
                 )
                 return
-            reused = product is not None
             if product is None:
                 product = self.create_provisional(
                     unit,
@@ -890,6 +950,7 @@ class CatalogImport:
                     understanding_id=usage.get("understanding_id"),
                     identity_deferred=identity["reason"] == "multiple_proven",
                 )
+                method = PROVISIONAL_MATCH
             elif not product["attributes"].get("identity_deferred"):
                 unit.remember_identity(product["id"], profile)
             unit.add(
@@ -897,8 +958,8 @@ class CatalogImport:
                 normalized_record_id=norm["id"],
                 product_id=product["id"],
                 stage="after_understanding",
-                method=method if reused else "new_provisional_no_identity_merge",
-                status="confirmed" if reused else "candidate",
+                method=method,
+                status="confirmed" if proven else "candidate",
                 candidate_product_ids=[entry["product_id"] for entry in identity["candidates"]],
                 evidence={
                     "understanding_id": usage.get("understanding_id"),
@@ -1082,8 +1143,9 @@ class CatalogImport:
                 unit.event(item["job_id"], kind, message, item_id=item["id"], data=data)
 
         result = self.classifier.select(fields, answer, emit)
+        allow_expansion = result.proposal and self.settings.taxonomy_auto_branch_enabled
         with self.store.transaction() as unit:
-            if result.proposal:
+            if allow_expansion:
                 unit.lock_taxonomy_change()
             else:
                 unit.freeze_taxonomy()
@@ -1130,14 +1192,16 @@ class CatalogImport:
                 result.unresolved = True
                 row = None
             if result.proposal:
-                created, note = unit.automatic_category_path(
-                    result.proposal,
-                    fields,
-                    answer,
-                    result.ksr,
-                    result.provenance.get("model_revision"),
-                    self.settings.taxonomy_auto_branch_daily_limit,
-                )
+                created, note = None, "Автоматическое расширение отключено"
+                if allow_expansion:
+                    created, note = unit.automatic_category_path(
+                        result.proposal,
+                        fields,
+                        answer,
+                        result.ksr,
+                        result.provenance.get("model_revision"),
+                        self.settings.taxonomy_auto_branch_daily_limit,
+                    )
                 unit.event(
                     item["job_id"],
                     "classification.expansion",
@@ -1308,11 +1372,22 @@ class CatalogImport:
             unit.remember_identity(product["id"], profile or identity_profile(fields, answer))
         return product
 
+    @staticmethod
+    def is_record_link(match: dict) -> bool:
+        """Различает сохранённую собственную карточку и гипотезу сопоставления."""
+        return match["status"] == "confirmed" or (
+            match["status"] == "candidate" and match["method"] == PROVISIONAL_MATCH
+        )
+
     def ensure_assignment_product(self, unit, item, product_id, answer=None, understanding_id=None):
         """Переиспользует связь той же нормализованной записи или создаёт свой Product."""
         if product_id:
             return product_id
         normalized_id = item["normalized_record_id"]
+        norm = unit.get("normalized_records", normalized_id)
+        if not answer and understanding_id:
+            answer = unit.get("product_understandings", understanding_id)["answer_json"]
+        profile = identity_profile(norm["attributes"]["fields"], answer)
         matches = unit.all("product_match_decisions", normalized_record_id=normalized_id)
         newest = sorted(matches, key=lambda match: match["created_at"], reverse=True)
         manual = {}
@@ -1322,24 +1397,31 @@ class CatalogImport:
         for match in newest:
             candidate = match["product_id"]
             if (
-                candidate
-                and manual.get(candidate) != "rejected"
-                and match["status"] in {"candidate", "confirmed"}
-                and unit.get("products", candidate)["status"] != "retired"
+                not candidate
+                or manual.get(candidate) == "rejected"
+                or not self.is_record_link(match)
+            ):
+                continue
+            known = unit.get("products", candidate)
+            if known["status"] != "retired" and (
+                match["status"] == "confirmed"
+                or not identity_conflicts(unit.product_profile(known), profile)
             ):
                 return candidate
-        norm = unit.get("normalized_records", normalized_id)
-        if not answer and understanding_id:
-            answer = unit.get("product_understandings", understanding_id)["answer_json"]
         product = self.create_provisional(
-            unit, item, norm["attributes"]["fields"], answer, understanding_id=understanding_id
+            unit,
+            item,
+            norm["attributes"]["fields"],
+            answer,
+            profile,
+            understanding_id=understanding_id,
         )
         unit.add(
             "product_match_decisions",
             normalized_record_id=normalized_id,
             product_id=product["id"],
             stage="after_understanding",
-            method="new_provisional_no_identity_merge",
+            method=PROVISIONAL_MATCH,
             status="candidate",
             evidence={"origin": "category_assignment"},
         )

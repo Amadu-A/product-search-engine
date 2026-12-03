@@ -6,6 +6,7 @@
 [Возможности каталога и API](docs/catalog.md).
 [Сопоставление изделий, предложения продавцов и объединение дублей](docs/product-matching.md).
 [Справочник КСР, автоматическое расширение дерева и повторная обработка](docs/ksr.md).
+[Технический аудит и очистка индекса категорий](docs/reports/catalog-risk-audit.md).
 
 Импорт каталогов товаров в PostgreSQL с нормализацией, распознаванием через shared
 VLM, поиском категорий в проектном Qdrant и ручной проверкой внутри `/admin/import`.
@@ -130,6 +131,10 @@ Ubuntu:
 bash scripts/test.sh        # настоящие временные PostgreSQL/Qdrant, MOCK inference
 bash scripts/test.sh --live # на aistation: реальные shared-модели, тестовые БД/индекс
 ```
+
+Если Docker исчерпал стандартный пул адресов, задайте свободную подсеть
+только на время проверки через `PRODUCT_SEARCH_TEST_SUBNET`. Скрипт использует
+её для своей временной сети.
 
 Для полного AITIM E2E должны присутствовать локальные
 `examples/aitim_200_raw.json` и `data/fixtures/categories_fixture.dump`.

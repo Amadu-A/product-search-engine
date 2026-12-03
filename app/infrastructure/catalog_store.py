@@ -12,10 +12,12 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import ARRAY, distinct_on, insert
 
 from app.domain.catalog import (
+    TERMINAL_ITEMS,
     CatalogError,
     ConflictError,
     DependencyUnavailable,
     fingerprint,
+    item_counters,
     json_value,
 )
 from app.domain.product_identity import (
@@ -243,6 +245,18 @@ class CatalogStore:
             unit.event(row["id"], "job.started", "Задание принято worker", stage="normalizing")
             return str(row["id"])
 
+    def queued_job_ids(self, limit: int) -> list[str]:
+        """Выбирает ограниченную порцию UUID для повторной публикации в RabbitMQ."""
+        jobs = self.tables["ingest_jobs"]
+        query = (
+            sa.select(jobs.c.id)
+            .where(jobs.c.status == "queued")
+            .order_by(jobs.c.created_at, jobs.c.id)
+            .limit(limit)
+        )
+        with self.engine.connect() as connection:
+            return [str(job_id) for job_id in connection.scalars(query)]
+
     def recover(self, lease_seconds: int) -> int:
         """Возвращает потерянные running jobs в очередь, сохраняя terminal items."""
         with self.transaction() as unit:
@@ -327,6 +341,10 @@ class CatalogSession:
 
     def unique(self, name: str, keys: dict, /, **values) -> dict:
         """Идемпотентно вставляет по SQL unique без перезаписи ранее принятого решения."""
+        return self.find_or_create(name, keys, **values)[0]
+
+    def find_or_create(self, name: str, keys: dict, /, **values) -> tuple[dict, bool]:
+        """Возвращает запись и признак первой вставки по уникальному ключу."""
         table = self.table(name)
         inserted = (
             self.connection.execute(
@@ -339,11 +357,11 @@ class CatalogSession:
             .one_or_none()
         )
         if inserted is not None:
-            return dict(inserted)
+            return dict(inserted), True
         rows = self.all(name, **keys)
         if len(rows) != 1:
             raise ConflictError("Неоднозначная идентичность записи")
-        return rows[0]
+        return rows[0], False
 
     def event(
         self, job_id, kind: str, message: str, *, item_id=None, stage=None, level="info", data=None
@@ -551,6 +569,33 @@ class CatalogSession:
                 "error_count",
             )
         }
+
+    def source_item_counters(self, job_id: UUID) -> dict:
+        """Считает статусы по файлам в PostgreSQL без чтения каждой строки в worker."""
+        items = self.table("ingest_job_items")
+        query = (
+            sa.select(items.c.file_id, items.c.status, sa.func.count())
+            .where(items.c.job_id == job_id)
+            .group_by(items.c.file_id, items.c.status)
+        )
+        counts = {}
+        for file_id, status, count in self.connection.execute(query):
+            counts.setdefault(file_id, {})[status] = count
+        return {file_id: item_counters(statuses) for file_id, statuses in counts.items()}
+
+    def pending_items(self, job_id: UUID, cursor: tuple[UUID, int] | None) -> list[dict]:
+        """Возвращает до 128 незавершённых позиций по индексированному ключу файла и строки."""
+        items = self.table("ingest_job_items")
+        order = (items.c.file_id, items.c.item_position)
+        query = (
+            sa.select(items)
+            .where(items.c.job_id == job_id, items.c.status.not_in(TERMINAL_ITEMS))
+            .order_by(*order)
+            .limit(128)
+        )
+        if cursor:
+            query = query.where(sa.tuple_(*order) > sa.tuple_(*cursor))
+        return [dict(row) for row in self.connection.execute(query).mappings()]
 
     @staticmethod
     def technical_errors(items):
@@ -1363,6 +1408,20 @@ class CatalogSession:
             )
             .values(product_id=product_id, updated_at=datetime.now(UTC))
         )
+
+    def offer_identity(self, offer: dict) -> dict:
+        """Читает факты карточки или первого наблюдения незакреплённого предложения."""
+        if offer["product_id"]:
+            return self.product_profile(self.get("products", offer["product_id"]))
+        price, records = (self.table(name) for name in ("price_observations", "normalized_records"))
+        query = (
+            sa.select(records.c.attributes["fields"])
+            .join(price, price.c.raw_record_id == records.c.raw_record_id)
+            .where(price.c.offer_id == offer["id"])
+            .order_by(price.c.observed_at, price.c.id, records.c.id)
+            .limit(1)
+        )
+        return identity_profile(self.connection.scalar(query) or {})
 
     def directory_candidate(self, directory: str, name: str | None) -> UUID | None:
         """Переиспользует неподтверждённое имя без слияния юридических лиц или Product."""

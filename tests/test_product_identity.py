@@ -214,6 +214,7 @@ def test_parallel_import_product_reuse_and_category_short_circuit(catalog, tmp_p
                     "price": "500",
                 }
             ],
+            source=f"fixture-supplier-{i}",
         )
         job = catalog.upload([(path.name, path)])["job"]["id"]
         catalog.start(job, f"parallel-{i}")
@@ -230,34 +231,113 @@ def test_parallel_import_product_reuse_and_category_short_circuit(catalog, tmp_p
         "test",
         "parallel-set-category",
     )
-    original = catalog.inference.answer
 
-    def just_understanding(step, values):
-        """Ошибка теста при лишнем запросе на категорию."""
-        assert step == 1
-        return original(step, values)
+    def forbidden(*_args, **_kwargs):
+        """Доказанные реквизиты и действующая категория обходят все вызовы поиска и модели."""
+        pytest.fail("Вызов модели или подбора категории для известного товара")
 
-    monkeypatch.setattr(catalog.inference, "answer", just_understanding)
-    third = run_import(
-        catalog,
-        input_file(
-            tmp_path,
-            [
-                {
-                    "name": "Светильник щитовой EKF 220В 5Вт ELM025",
-                    "mpn": "ELM025",
-                    "brand": "EKF",
-                    "seller": "Третий магазин",
-                    "price": "600",
-                }
-            ],
-        ),
-    )
+    monkeypatch.setattr(catalog.inference, "answer", forbidden)
+    monkeypatch.setattr(catalog.inference, "embed", forbidden)
+    monkeypatch.setattr(catalog.index, "candidates", forbidden)
+    row = {
+        "name": "Светильник щитовой EKF 220В 5Вт ELM025",
+        "mpn": "ELM025",
+        "brand": "EKF",
+        "source_key": "seller-31",
+        "seller": "Третий магазин",
+        "price": "600",
+        "category_path": ["Исходные группы поставщика", "Комплектующие"],
+    }
+    third = run_import(catalog, input_file(tmp_path, [row], source="fixture-supplier-third"))
     item = catalog.report(third)["items"][0]
     assert item["product_id"] == first["product_id"] and item["category_id"] == str(category)
+    changed = input_file(tmp_path, [{**row, "price": "650"}], source="fixture-supplier-third")
+    for _ in range(2):
+        repeat = run_import(catalog, changed)
+        assert catalog.report(repeat)["items"][0]["product_id"] == first["product_id"]
     with catalog.store.transaction() as unit:
         assert len(unit.all("products")) == 1
-        assert len(unit.all("offers", product_id=UUID(first["product_id"]))) == 3
+        offers = unit.all("offers", product_id=UUID(first["product_id"]))
+        assert len(offers) == 3
+        supplier = next(
+            offer for offer in offers if offer["source_offer_key"].startswith("seller-31:")
+        )
+        prices = unit.all("price_observations", offer_id=supplier["id"])
+        assert sorted(price["raw_price"] for price in prices) == ["600", "650"]
+        assert all(
+            unit.get("raw_records", price["raw_record_id"])["payload"]["category_path"]
+            == row["category_path"]
+            for price in prices
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("prelinked", [False, True])
+def test_reused_source_offer_key_cannot_add_price_to_conflicting_product(
+    catalog, tmp_path, prelinked
+):
+    """Одинаковый код продавца у двух доказанно разных исполнений изолирует цены."""
+    row = {
+        "name": "Выключатель EKF ELM025 220В",
+        "mpn": "ELM025",
+        "brand": "EKF",
+        "source_key": "supplier-sku",
+        "seller": "Один продавец",
+        "price": "600",
+    }
+    second_row = {**row, "name": "Выключатель EKF ELM026 12В", "mpn": "ELM026", "price": "700"}
+    jobs = []
+    for fields in (row, second_row):
+        path = input_file(tmp_path, [fields])
+        job = catalog.upload([(path.name, path)])["job"]["id"]
+        catalog.start(job, "start:" + job)
+        jobs.append(job)
+        if prelinked:
+            assert catalog.store.claim_job(job) == job
+            catalog.process(job)
+    if not prelinked:
+        for job in jobs:
+            assert catalog.store.claim_job(job) == job
+            catalog.process(job)
+    first, second = jobs
+    first_id = catalog.report(first)["items"][0]["product_id"]
+    second_id = catalog.report(second)["items"][0]["product_id"]
+    assert first_id and second_id and first_id != second_id
+    with catalog.store.transaction() as unit:
+        first_offer = unit.all("offers", product_id=UUID(first_id))[0]
+        second_offer = unit.all("offers", product_id=UUID(second_id))[0]
+        old = unit.all("price_observations", offer_id=first_offer["id"])
+        new = unit.all("price_observations", offer_id=second_offer["id"])
+    assert [price["raw_price"] for price in old] == ["600"]
+    assert [price["raw_price"] for price in new] == ["700"]
+    assert any(issue["code"] == "source_offer_identity_conflict" for issue in new[0]["issues"])
+
+
+@pytest.mark.integration
+def test_replay_keeps_own_provisional_without_promoting_other_candidate(catalog, tmp_path):
+    """Сохранённая гипотеза о другой карточке не становится подтверждённой связью."""
+    path = input_file(tmp_path, [{"name": "Оптический дефлектор установки"}])
+    first = run_import(catalog, path)
+    item = catalog.report(first)["items"][0]
+    assert item["status"] == "taxonomy_gap" and item["product_id"]
+    with catalog.store.transaction() as unit:
+        related = unit.get("ingest_job_items", item["id"])
+        other = unit.add("products", canonical_name="Другое изделие")["id"]
+        unit.add(
+            "product_match_decisions",
+            normalized_record_id=related["normalized_record_id"],
+            product_id=other,
+            stage="after_understanding",
+            method="unverified_suggestion",
+            status="candidate",
+        )
+    repeat = run_import(catalog, path)
+    assert catalog.report(repeat)["items"][0]["product_id"] == item["product_id"]
+    with catalog.store.transaction() as unit:
+        assert not unit.all("product_match_decisions", product_id=other, status="confirmed")
+        assert not unit.all(
+            "product_match_decisions", product_id=UUID(item["product_id"]), status="confirmed"
+        )
 
 
 @pytest.mark.integration

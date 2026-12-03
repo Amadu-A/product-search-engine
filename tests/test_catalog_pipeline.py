@@ -3,6 +3,9 @@
 
 import json
 from pathlib import Path
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +16,7 @@ from app.catalog_bootstrap import build_catalog
 from app.domain.catalog import ConflictError, DependencyUnavailable
 from app.presentation.api import create_app
 from app.settings import Settings
+from app.workers import catalog as catalog_worker
 from tests.test_postgres import importer
 
 pytestmark = pytest.mark.integration
@@ -37,17 +41,19 @@ def catalog(db_engine, snapshot, tmp_path):
             "/collections/aliases",
             {"actions": [{"delete_alias": {"alias_name": service.index.alias}}]},
         )
-        service.index.request("DELETE", "/collections/" + state["collection_name"])
+    for key in ("collection_name", "previous_collection_name", "building_collection_name"):
+        if state.get(key):
+            service.index.request("DELETE", "/collections/" + state[key], missing=True)
 
 
-def input_file(tmp_path, rows=None) -> Path:
+def input_file(tmp_path, rows=None, *, source="synthetic_test") -> Path:
     """Записывает только собственные синтетические товары, без внешнего каталога."""
     path = tmp_path / "input.json"
     path.write_text(
         json.dumps(
             {
                 "schema_version": 1,
-                "source": "synthetic_test",
+                "source": source,
                 "items": rows
                 or [
                     {
@@ -75,6 +81,43 @@ def run_import(service, path):
     assert service.store.claim_job(identifier) == identifier
     service.process(identifier)
     return identifier
+
+
+def test_worker_claims_while_index_rebuild_is_waiting(catalog, tmp_path, monkeypatch):
+    """Длительный индексный вызов не задерживает claim и прогресс обычного задания."""
+    path = input_file(tmp_path, [{"name": "Кабель тестовый"}])
+    job = catalog.upload([(path.name, path)])["job"]["id"]
+    catalog.start(job, "worker-index-in-parallel")
+    indexing, release, processed = Event(), Event(), Event()
+    process = catalog.process
+
+    def sync():
+        """Имитирует ожидающую сетевую операцию индекса."""
+        indexing.set()
+        assert release.wait(10)
+
+    def run_job(identifier):
+        """Проверяет, что обычное задание завершилось во время ожидания индекса."""
+        assert indexing.wait(5)
+        assert not release.is_set()
+        process(identifier)
+        processed.set()
+
+    def finish_loop(_seconds):
+        """Выводит тестовый worker после обработки строки."""
+        assert processed.wait(8)
+        release.set()
+        raise StopIteration
+
+    monkeypatch.setattr(catalog_worker, "build_catalog", lambda _settings: catalog)
+    monkeypatch.setattr(
+        catalog_worker, "time", SimpleNamespace(monotonic=monotonic, sleep=finish_loop)
+    )
+    monkeypatch.setattr(catalog.index, "sync", sync)
+    monkeypatch.setattr(catalog, "process", run_job)
+    with pytest.raises(StopIteration):
+        catalog_worker.run(catalog.settings)
+    assert catalog.job(job)["processed_count"] == 1
 
 
 def test_migration_preserves_categories_and_raw_immutable(catalog):

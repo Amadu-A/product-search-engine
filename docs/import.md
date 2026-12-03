@@ -117,16 +117,22 @@ PostgreSQL — источник истины. Триггеры категори�
 Ошибки имеют durable attempts/backoff; периодический reconciliation восстанавливает
 потерянные/лишние точки. `indexed_vectors_count` не используется как точный счётчик.
 
-Модель/размерность/template меняются через новую versioned collection, полную сверку
-и атомарный alias switch. Предыдущая коллекция сохраняется; автоматического удаления
-старых коллекций нет, retention выполняет оператор после проверки. При отставании
-индекса классификация переходит к обходу SQL-дерева. Перед решением SQL повторно проверяет
-существование, путь, active/assignable/status в короткой транзакции.
+При смене модели, размерности или шаблона строится новое поколение. Alias
+переключается после проверки UUID, хешей и ревизии embedding. Миграция
+`0012_index_lifecycle` сохраняет ход незавершённой сборки и одну предыдущую
+коллекцию. Скопившиеся коллекции разбираются оператором через
+`taxonomy-index-cleanup` с отдельным подтверждением SHA-256. При отставании
+индекса доступен лексический поиск. SQL проверяет существование, путь,
+активность и разрешённость назначения перед записью категории.
 
-`taxonomy-index-status` показывает фактическое состояние.
-`taxonomy-reindex --dry-run` не пишет; `taxonomy-reindex --apply` синхронизирует;
-`--force` создаёт новый полный build. API reindex ставит durable сигнал worker.
-Одиночные ветви: `taxonomy-singletons`, `GET /api/v1/taxonomy/singletons` — только аудит.
+`taxonomy-index-status` показывает состояние. `taxonomy-reindex --dry-run`
+читает данные, `taxonomy-reindex --apply` синхронизирует проекцию.
+`--force` запрашивает полную сборку. Запрос reindex из API ставит сигнал
+в outbox. `taxonomy-singletons` и `GET /api/v1/taxonomy/singletons`
+показывают одиночные ветви и межветочные совпадения для проверки.
+При `TAXONOMY_AUTO_BRANCH_ENABLED=false` сохраняются автоматические
+назначения в существующие категории. Предложения новых веток остаются
+для ручной проверки. [Аудит и порядок очистки](reports/catalog-risk-audit.md).
 Изменение дерева требует отдельного `taxonomy-change --input FILE --idempotency-key KEY`,
 проверки preview и `taxonomy-change-apply --change-id UUID --expected-sha256 SHA --idempotency-key KEY`.
 SHA берётся из `preview_sha256` ответа предложения. Конфликт данных требует нового preview.

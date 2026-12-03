@@ -47,6 +47,7 @@ class SharedInference:
         )
         self.mode = settings.inference_mode
         self.probe_times = {}
+        self.revision_lock = threading.Lock()
         self.semaphore = threading.BoundedSemaphore(settings.inference_concurrency)
         self.usage = ContextVar("classification_vlm_usage", default=None)
         self.model_revision = (
@@ -146,16 +147,29 @@ class SharedInference:
             "model_revision": self.model_revision,
         }
 
-    def ensure_revision(self, embedding: bool = False) -> None:
+    def ensure_revision(self, embedding: bool = False, *, refresh: bool = False) -> None:
         """Фиксирует наблюдаемую API revision, когда оператор не указал точную weights revision."""
+        configured = (
+            self.settings.shared_embedding_model_revision
+            if embedding
+            else self.settings.shared_vlm_model_revision
+        )
+        if self.mode == "mock" or configured != "unverified":
+            return
+        with self.revision_lock:
+            self.probe_revision(embedding, refresh)
+
+    def probe_revision(self, embedding: bool, refresh: bool) -> None:
+        """Обновляет только наблюдаемую ревизию, сохраняя заданную оператором."""
         attribute = "embedding_revision" if embedding else "model_revision"
         revision = getattr(self, attribute)
-        refresh = (
-            revision.startswith("observed-api-")
-            and time.monotonic() - self.probe_times.get(attribute, 0)
-            > self.settings.taxonomy_reconcile_interval_seconds
+        expired = (
+            time.monotonic() - self.probe_times.get(attribute, float("-inf"))
+            >= self.settings.taxonomy_reconcile_interval_seconds
         )
-        if self.mode == "mock" or (revision != "unverified" and not refresh):
+        if revision != "unverified" and not (
+            revision.startswith("observed-api-") and (refresh or expired)
+        ):
             return
         base = (
             self.settings.shared_embedding_base_url
@@ -166,7 +180,9 @@ class SharedInference:
             self.settings.shared_embedding_model if embedding else self.settings.shared_vlm_model
         )
         try:
-            response = self.client.get(base.rstrip("/") + "/models")
+            response = self.client.get(
+                base.rstrip("/") + "/models", timeout=self.settings.readiness_timeout_seconds
+            )
             response.raise_for_status()
             model = next(row for row in response.json()["data"] if row["id"] == logical)
             revision = (

@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     supplier_cache_seconds: int = Field(default=86400, ge=900, le=604800)
     taxonomy_max_nodes: int = Field(default=20000, ge=1, le=100000)
     taxonomy_max_depth: int = Field(default=32, ge=1, le=128)
+    taxonomy_auto_branch_enabled: bool = True
     taxonomy_auto_branch_daily_limit: int = Field(default=30, ge=1, le=200)
     import_item_concurrency: int = Field(default=2, ge=1, le=3)
     artifact_dir: Path = Path(".tmp/taxonomy")

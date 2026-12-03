@@ -141,6 +141,13 @@ def dispatch_catalog(args, settings) -> dict:
         )
     if args.command == "taxonomy-index-status":
         return service.index.status()
+    if args.command == "taxonomy-index-cleanup":
+        return service.index.cleanup(
+            apply=args.apply,
+            expected_sha256=args.expected_sha256,
+            keep=args.keep,
+            limit=args.limit,
+        )
     if args.command == "taxonomy-reindex":
         if not args.apply:
             return {

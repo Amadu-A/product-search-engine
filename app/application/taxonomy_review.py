@@ -1,6 +1,7 @@
 # app/application/taxonomy_review.py
 """Явные changesets одиночных ветвей; ни один узел не удаляется автоматически."""
 
+from collections import defaultdict
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -22,12 +23,18 @@ class TaxonomyReview:
         self.store = store
 
     def singletons(self) -> dict:
-        """Сверяет реальные активные ветви вместо старого кандидатного отчёта."""
+        """Показывает одиночные ветви и совпадения имён или утверждённых синонимов."""
         rows = self.store.categories()
         children = {}
+        by_term = defaultdict(list)
         for row in rows:
             if row["is_active"]:
                 children.setdefault(row["parent_id"], []).append(row)
+            if row["ancestors_active"] and row["review_status"] != "deprecated":
+                for term in {normalized_key(name) for name in (row["name"], *row["aliases"])} - {
+                    ""
+                }:
+                    by_term[term].append(row)
         return {
             "mutated": False,
             "singletons": [
@@ -39,6 +46,18 @@ class TaxonomyReview:
                 }
                 for r in rows
                 if r["is_active"] and len(children.get(r["id"], [])) == 1
+            ],
+            "cross_branch_candidates": [
+                {
+                    "term": term,
+                    "categories": [
+                        {"id": str(row["id"]), "path": row["path_names"]}
+                        for row in sorted(group, key=lambda row: (row["path_names"], row["id"]))
+                    ],
+                    "requires_review": True,
+                }
+                for term, group in sorted(by_term.items())
+                if len({row["parent_id"] for row in group}) > 1
             ],
         }
 

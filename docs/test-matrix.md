@@ -29,6 +29,12 @@
 | Qdrant outage | Pending outbox/backoff без ACK, восстановление | test_catalog_pipeline |
 | Move/delete/aliases/dimension | UUID/hash/пути согласованы, alias переключён атомарно | test_category_index_regression |
 | SQL change во время embedding | Snapshot revision не ACK-ает новое событие | test_category_index_regression |
+| Сбой сборки или потеря ACK после смены alias | Повтор использует сохранённое поколение и подтверждает актуальный target | test_category_index_regression |
+| Ревизия embedding изменилась в запросе | Пакет отклоняется до записи | test_category_index_regression |
+| Устаревшая коллекция | Preview + SHA защищают aliases, предыдущее поколение, staging и КСР | test_category_index_regression |
+| Смена метаданных точки | Payload сохраняется без повторного embedding | test_category_index_regression |
+| Повтор SKU и неподтверждённый кандидат | Конфликтующие цены изолируются, гипотеза не становится связью | test_product_identity |
+| Сверка индекса ожидает | Worker забирает и завершает задание в отдельном потоке | test_catalog_pipeline |
 | Одиночки и changeset | Preview без мутации, hash conflict, переназначение/redirect | test_catalog_contracts |
 | Bulk и optimistic lock | Только отмеченные UUID после preview, конфликты явно | test_catalog_pipeline, test_catalog_browser |
 | Swagger/SSE | DTO, idempotent start, replay Last-Event-ID | test_catalog_pipeline |

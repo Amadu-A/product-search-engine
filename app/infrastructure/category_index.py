@@ -3,8 +3,10 @@
 
 import hashlib
 import json
+import logging
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -15,7 +17,18 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 
 from app.application.category_selection import candidate_view
-from app.domain.catalog import DependencyUnavailable, fingerprint, json_value, query_attributes
+from app.domain.catalog import (
+    CatalogError,
+    ConflictError,
+    DependencyUnavailable,
+    fingerprint,
+    json_value,
+    query_attributes,
+)
+
+COLLECTION = re.compile(r"product_taxonomy_categories_v1_[a-f0-9]{12}_[a-f0-9]{12}")
+VECTOR_FIELDS = ("document_sha256", "embedding_model_revision", "embedding_dimensions")
+LOG = logging.getLogger(__name__)
 
 
 class CategoryIndex:
@@ -54,7 +67,9 @@ class CategoryIndex:
         except (httpx.HTTPError, ValueError) as error:
             raise DependencyUnavailable("Qdrant недоступен или отклонил контракт") from error
 
-    def projection(self, category: dict, revision: int) -> tuple[str, dict]:
+    def projection(
+        self, category: dict, revision: int, signature: tuple[str, int]
+    ) -> tuple[str, dict]:
         """Сериализует template точно; непроверенные описания не входят в embedding."""
         reviewed = category["review_status"] == "approved"
         blank = self.contract["category_document"]["missing_text_placeholder"]
@@ -86,8 +101,8 @@ class CategoryIndex:
             taxonomy_revision=revision,
             aliases_version=fingerprint(category["aliases"]),
             document_version=self.contract["category_document"]["template_version"],
-            embedding_model_revision=self.inference.embedding_revision,
-            embedding_dimensions=self.inference.dimensions,
+            embedding_model_revision=signature[0],
+            embedding_dimensions=signature[1],
         )
         return document, json_value(payload)
 
@@ -108,26 +123,16 @@ class CategoryIndex:
     def status(self) -> dict:
         """Возвращает durable index state и outbox backlog независимо от UI."""
         with self.store.transaction() as unit:
-            states = unit.all("taxonomy_index_state")
-            outbox = unit.table("taxonomy_index_outbox")
-            pending = unit.connection.scalar(
-                sa.select(sa.func.count())
-                .select_from(outbox)
-                .where(outbox.c.processed_at.is_(None))
-            )
-            retryable = unit.connection.scalar(
-                sa.select(sa.func.count())
-                .select_from(outbox)
-                .where(
-                    outbox.c.processed_at.is_(None),
-                    outbox.c.attempts < self.settings.taxonomy_outbox_max_attempts,
-                    sa.or_(
-                        outbox.c.next_attempt_at.is_(None),
-                        outbox.c.next_attempt_at <= sa.func.now(),
-                    ),
+            state = self.read_state(unit)
+            table = unit.table("taxonomy_index_outbox")
+            pending, retryable = unit.connection.execute(
+                sa.select(
+                    sa.func.count(),
+                    sa.func.count().filter(self.retryable(table)),
                 )
-            )
-        state = states[0] if states else {"status": "uninitialized"}
+                .select_from(table)
+                .where(table.c.processed_at.is_(None))
+            ).one()
         return json_value(
             {
                 **state,
@@ -137,18 +142,41 @@ class CategoryIndex:
             }
         )
 
-    def sync(self, force: bool = False) -> dict:
-        """Под advisory lock проверяет проекцию и ACK только после wait=true и scroll."""
+    @staticmethod
+    def read_state(unit) -> dict:
+        """Читает состояние действующей проекции без подсчёта очереди."""
+        states = unit.all("taxonomy_index_state")
+        return states[0] if states else {"status": "uninitialized"}
+
+    def retryable(self, table):
+        """Выбирает события с доступной повторной попыткой."""
+        return sa.and_(
+            table.c.attempts < self.settings.taxonomy_outbox_max_attempts,
+            sa.or_(table.c.next_attempt_at.is_(None), table.c.next_attempt_at <= sa.func.now()),
+        )
+
+    @contextmanager
+    def index_lock(self):
+        """Сериализует сборку, переключение alias и операторскую очистку."""
         with self.store.engine.connect() as lock:
             acquired = lock.scalar(
                 sa.text("SELECT pg_try_advisory_lock(hashtext('product_taxonomy_index_v1'))")
             )
             lock.commit()
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    lock.execute(
+                        sa.text("SELECT pg_advisory_unlock(hashtext('product_taxonomy_index_v1'))")
+                    )
+                    lock.commit()
+
+    def sync(self, force: bool = False) -> dict:
+        """Проверяет проекцию и подтверждает outbox после верификации."""
+        with self.index_lock() as acquired:
             if not acquired:
-                return {
-                    "status": "syncing",
-                    "reason": "Другой index worker выполняет синхронизацию",
-                }
+                return {"status": "syncing", "reason": "Индекс уже обслуживается"}
             try:
                 return self._sync(force)
             except Exception as error:
@@ -168,124 +196,261 @@ class CategoryIndex:
                     last_error=f"{type(error).__name__}: синхронизация не подтверждена",
                 )
                 raise
-            finally:
-                lock.execute(
-                    sa.text("SELECT pg_advisory_unlock(hashtext('product_taxonomy_index_v1'))")
-                )
-                lock.commit()
 
     def save_state(self, **values) -> None:
         """Сохраняет наблюдаемое состояние; готовность не выводится из count оптимизатора."""
         with self.store.transaction() as unit:
-            table = unit.table("taxonomy_index_state")
-            defaults = {
-                "collection_alias": self.alias,
-                "embedding_dimensions": self.inference.dimensions,
-            }
-            unit.connection.execute(
-                insert(table)
-                .values(id=1, **defaults, **values)
-                .on_conflict_do_update(index_elements=[table.c.id], set_={**defaults, **values})
-            )
+            self.write_state(unit, **values)
 
-    def _sync(self, force: bool) -> dict:
-        """Делает bounded batch upsert/delete, версионирует несовместимые индексы."""
-        self.event_ids = []
-        revision, snapshot = self.store.index_snapshot()
+    def write_state(self, unit, **values) -> None:
+        """Обновляет поколение и ACK в одной транзакции, если передан тот же UoW."""
+        table = unit.table("taxonomy_index_state")
+        row = {"collection_alias": self.alias, **values}
+        unit.connection.execute(
+            insert(table)
+            .values(id=1, **{"embedding_dimensions": self.inference.dimensions, **row})
+            .on_conflict_do_update(index_elements=[table.c.id], set_=row)
+        )
+
+    def aliases(self) -> dict[str, str]:
+        """Читает все алиасы, чтобы защитить любой используемый target."""
+        return {
+            row["alias_name"]: row["collection_name"]
+            for row in self.request("GET", "/aliases")["aliases"]
+        }
+
+    def compatible_prefix(self, signature: tuple[str, int]) -> str:
+        """Сохраняет формат существующих совместимых поколений."""
+        version = fingerprint(
+            {
+                "revision": signature[0],
+                "dimensions": signature[1],
+                "template": self.contract["category_document"],
+            }
+        )[:12]
+        return f"product_taxonomy_categories_v1_{version}_"
+
+    def embedding_signature(self, *, refresh: bool = False) -> tuple[str, int]:
+        """Фиксирует пару ревизии и размерности для всего сетевого цикла."""
+        self.inference.ensure_revision(embedding=True, refresh=refresh)
+        return self.inference.embedding_revision, self.inference.dimensions
+
+    def guarded_embedding(
+        self, documents: list[str], signature: tuple[str, int], *, refresh: bool = False
+    ) -> list[list[float]]:
+        """Отклоняет пакет до записи, если во время запроса поменялась модель."""
+        vectors = self.inference.embed(documents)
+        if self.embedding_signature(refresh=refresh) != signature:
+            raise DependencyUnavailable("Ревизия embedding изменилась во время запроса")
+        return vectors
+
+    def discard_collection(self, name: str, protected: set[str]) -> bool:
+        """Удаляет версионированный target проекта после повторной проверки aliases."""
+        if not COLLECTION.fullmatch(name) or name in protected or name in self.aliases().values():
+            return False
+        removed = self.request("DELETE", f"/collections/{name}", missing=True)
+        if removed is False and self.request("GET", f"/collections/{name}", missing=True):
+            raise DependencyUnavailable("Qdrant не подтвердил удаление поколения")
+        return True
+
+    def staged_target(self, state: dict, prefix: str, current: str | None) -> str:
+        """Возобновляет совместимую сборку вместо выделения коллекции при каждом retry."""
+        pending = state.get("building_collection_name")
+        published = {current, state.get("collection_name"), state.get("previous_collection_name")}
+        if pending and pending not in published and pending.startswith(prefix):
+            if COLLECTION.fullmatch(pending) and pending not in self.aliases().values():
+                return pending
+        if pending:
+            self.discard_collection(pending, published)
+        return prefix + uuid4().hex[:12]
+
+    def cleanup(self, *, apply: bool, expected_sha256: str | None, keep: list[str], limit: int):
+        """Показывает ограниченный план и применяет его только по подтверждённому SHA-256."""
+        if not 1 <= limit <= 100 or any(not COLLECTION.fullmatch(name) for name in keep):
+            raise CatalogError("Укажите лимит от 1 до 100 и имена поколений собственного индекса")
+        with self.index_lock() as acquired:
+            if not acquired:
+                raise ConflictError("Сейчас индекс синхронизируется. Повторите после завершения.")
+            state = self.status()
+            aliases = self.aliases()
+            current = aliases.get(self.alias)
+            if (
+                not current
+                or not COLLECTION.fullmatch(current)
+                or current != state.get("collection_name")
+                or state["status"] != "ready"
+            ):
+                raise ConflictError("Очистка доступна после подтверждённой синхронизации индекса")
+            protected = set(aliases.values()) | set(keep)
+            protected.update(
+                state[key]
+                for key in ("previous_collection_name", "building_collection_name")
+                if state.get(key)
+            )
+            names = {row["name"] for row in self.request("GET", "/collections")["collections"]}
+            candidates = sorted(name for name in names - protected if COLLECTION.fullmatch(name))
+            plan = {
+                "alias": self.alias,
+                "active_collection": current,
+                "protected_collections": sorted(protected),
+                "eligible_collections": len(candidates),
+                "collections": candidates[:limit],
+            }
+            checksum = fingerprint(plan)
+            if not apply:
+                return {"dry_run": True, "plan_sha256": checksum, **plan}
+            if expected_sha256 != checksum:
+                raise ConflictError("План изменился. Проверьте свежий preview и его SHA-256.")
+            removed = []
+            for name in plan["collections"]:
+                if not self.discard_collection(name, protected):
+                    raise ConflictError("У поколения появился alias; повторите preview.")
+                removed.append(name)
+            return {"dry_run": False, "plan_sha256": checksum, "removed": removed, **plan}
+
+    def note_attempt(self, revision: int) -> dict:
+        """Фиксирует попытку по видимым событиям, запоминая состояние поколений."""
         with self.store.transaction() as unit:
+            state = self.read_state(unit)
             outbox = unit.table("taxonomy_index_outbox")
-            pending = (
-                unit.connection.execute(
-                    sa.select(outbox)
+            self.event_ids = list(
+                unit.connection.scalars(
+                    sa.select(outbox.c.id)
                     .where(
                         outbox.c.processed_at.is_(None),
                         outbox.c.id <= revision,
-                        outbox.c.attempts < self.settings.taxonomy_outbox_max_attempts,
-                        sa.or_(
-                            outbox.c.next_attempt_at.is_(None),
-                            outbox.c.next_attempt_at <= sa.func.now(),
-                        ),
+                        self.retryable(outbox),
                     )
                     .order_by(outbox.c.id)
                     .with_for_update(skip_locked=True)
                     .limit(10000)
                 )
-                .mappings()
-                .all()
             )
-            event_ids = [row["id"] for row in pending]
-            self.event_ids = event_ids
-            if event_ids:
+            if self.event_ids:
                 unit.connection.execute(
                     outbox.update()
-                    .where(outbox.c.id.in_(event_ids))
+                    .where(outbox.c.id.in_(self.event_ids))
                     .values(attempts=outbox.c.attempts + 1)
                 )
-        self.inference.ensure_revision(embedding=True)
-        categories = [row for row in snapshot if row["is_active"] and row["ancestors_active"]]
-        projections = {str(row["id"]): self.projection(row, revision) for row in categories}
-        aliases = self.request("GET", "/aliases")["aliases"]
-        current = next(
-            (a["collection_name"] for a in aliases if a["alias_name"] == self.alias), None
-        )
-        version = fingerprint(
-            {
-                "revision": self.inference.embedding_revision,
-                "dimensions": self.inference.dimensions,
-                "template": self.contract["category_document"],
-            }
-        )[:12]
-        prefix = "product_taxonomy_categories_v1_" + version + "_"
-        rebuild = force or current is None or not current.startswith(prefix)
-        target = prefix + uuid4().hex[:12] if rebuild else current
-        self.save_state(status="syncing", last_error=None)
-        if rebuild:
+            return state
+
+    def collection_info(self, name: str | None, prefix: str) -> dict | None:
+        """Запрашивает параметры только у коллекции с совместимым именем."""
+        if name and name.startswith(prefix) and COLLECTION.fullmatch(name):
+            return self.request("GET", f"/collections/{name}", missing=True)
+        return None
+
+    def target_collection(
+        self, state: dict, current: str | None, signature: tuple[str, int], force: bool
+    ) -> str:
+        """Использует совместимую коллекцию либо открывает сохранённую staging-сборку."""
+        prefix = self.compatible_prefix(signature)
+        candidate = current or state.get("collection_name")
+        info = self.collection_info(candidate, prefix) if not force else None
+        pending = state.get("building_collection_name")
+        resume = pending and pending != candidate and pending.startswith(prefix)
+        if self.compatible_vectors(info, signature[1]) and not resume:
+            if pending:
+                self.discard_collection(
+                    pending, {current, candidate, state.get("previous_collection_name")}
+                )
+            return candidate
+        target = self.staged_target(state, prefix, current)
+        self.save_state(status="syncing", last_error=None, building_collection_name=target)
+        info = self.collection_info(target, prefix)
+        if info and not self.compatible_vectors(info, signature[1]):
+            if not self.discard_collection(target, {current, state.get("collection_name")}):
+                raise DependencyUnavailable("Нельзя заменить несовместимую staging-коллекцию")
+            info = None
+        if not info:
             self.request(
                 "PUT",
                 f"/collections/{target}",
-                {"vectors": {"dense": {"size": self.inference.dimensions, "distance": "Cosine"}}},
+                {"vectors": {"dense": {"size": signature[1], "distance": "Cosine"}}},
             )
-            actual = {}
-        else:
-            actual = self.scroll(target)
+        return target
+
+    @staticmethod
+    def compatible_vectors(info: dict | None, dimensions: int) -> bool:
+        """Проверяет векторный контракт, допуская разные параметры хранения."""
+        if not info:
+            return False
+        dense = info["config"]["params"]["vectors"].get("dense", {})
+        return dense.get("size") == dimensions and dense.get("distance") == "Cosine"
+
+    @staticmethod
+    def matching_payload(left: dict, right: dict) -> bool:
+        """Не требует переписывать точки только из-за номера ревизии таксономии."""
+        return all(
+            left.get(key) == value for key, value in right.items() if key != "taxonomy_revision"
+        )
+
+    def write_projection(
+        self, target: str, signature: tuple[str, int], projections: dict
+    ) -> tuple[int, int, int]:
+        """Разделяет векторизацию, обновление метаданных и удаление отсутствующих точек."""
+        actual = self.scroll(target)
         changed = [
             key
             for key, (_, payload) in projections.items()
-            if key not in actual
-            or any(
-                actual[key].get(field) != payload[field]
-                for field in payload
-                if field != "taxonomy_revision"
-            )
+            if not self.matching_payload(actual.get(key, {}), payload)
         ]
+        vector_keys, payload_keys = [], []
+        for key in changed:
+            existing, expected = actual.get(key, {}), projections[key][1]
+            keys = (
+                vector_keys
+                if any(existing.get(field) != expected[field] for field in VECTOR_FIELDS)
+                else payload_keys
+            )
+            keys.append(key)
+        deleted = sorted(set(actual) - set(projections))
+        if not changed and not deleted:
+            return 0, 0, 0
+        self.save_state(status="syncing", last_error=None)
         batch_size = self.settings.embedding_batch_size
-        for start in range(0, len(changed), batch_size):
-            keys = changed[start : start + batch_size]
-            vectors = self.inference.embed([projections[key][0] for key in keys])
+        for start in range(0, len(vector_keys), batch_size):
+            keys = vector_keys[start : start + batch_size]
+            vectors = self.guarded_embedding(
+                [projections[key][0] for key in keys], signature, refresh=True
+            )
             points = [
                 {"id": key, "vector": {"dense": vector}, "payload": projections[key][1]}
                 for key, vector in zip(keys, vectors, strict=True)
             ]
             self.request("PUT", f"/collections/{target}/points?wait=true", {"points": points})
-        deleted = sorted(set(actual) - set(projections))
-        if deleted:
+        for start in range(0, len(payload_keys), 128):
+            operations = [
+                {"set_payload": {"points": [key], "payload": projections[key][1]}}
+                for key in payload_keys[start : start + 128]
+            ]
             self.request(
-                "POST", f"/collections/{target}/points/delete?wait=true", {"points": deleted}
+                "POST", f"/collections/{target}/points/batch?wait=true", {"operations": operations}
+            )
+        for start in range(0, len(deleted), 256):
+            self.request(
+                "POST",
+                f"/collections/{target}/points/delete?wait=true",
+                {"points": deleted[start : start + 256]},
             )
         verified = self.scroll(target)
         if set(verified) != set(projections) or any(
-            any(
-                verified[key].get(field) != payload[field]
-                for field in payload
-                if field != "taxonomy_revision"
-            )
+            not self.matching_payload(verified[key], payload)
             for key, (_, payload) in projections.items()
         ):
             raise DependencyUnavailable("Qdrant reconciliation: UUID/hash mismatch")
-        if rebuild:
-            actions = [{"delete_alias": {"alias_name": self.alias}}] if current else []
-            actions.append({"create_alias": {"collection_name": target, "alias_name": self.alias}})
-            self.request("POST", "/collections/aliases", {"actions": actions})
+        return len(vector_keys), len(payload_keys), len(deleted)
+
+    def switch_alias(self, current: str | None, target: str) -> None:
+        """Переключает проверенное поколение атомарно и сверяет фактический alias."""
+        actions = [{"delete_alias": {"alias_name": self.alias}}] if current else []
+        actions.append({"create_alias": {"collection_name": target, "alias_name": self.alias}})
+        self.request("POST", "/collections/aliases", {"actions": actions})
+        if self.aliases().get(self.alias) != target:
+            raise DependencyUnavailable("Qdrant не подтвердил переключение alias")
+
+    def finish_snapshot(self, revision: int, **values) -> None:
+        """Подтверждает SQL-снимок и метаданные поколения вместе."""
         now = datetime.now(UTC)
         with self.store.transaction() as unit:
             table = unit.table("taxonomy_index_outbox")
@@ -294,33 +459,75 @@ class CategoryIndex:
                 .where(table.c.id <= revision, table.c.processed_at.is_(None))
                 .values(processed_at=now, last_error=None, next_attempt_at=None)
             )
-        pending_now = self.status()["pending_events"]
-        self.save_state(
-            status="stale" if pending_now else "ready",
+            outdated = unit.taxonomy_revision() != revision
+            self.write_state(
+                unit,
+                status="stale" if outdated else "ready",
+                indexed_revision=revision,
+                building_collection_name=None,
+                last_successful_reconciliation=now,
+                last_indexed_at=now,
+                last_error=None,
+                **values,
+            )
+
+    def _sync(self, force: bool) -> dict:
+        """Исправляет совместимую проекцию или возобновляет подготовку нового поколения."""
+        self.event_ids = []
+        revision, snapshot = self.store.index_snapshot()
+        state = self.note_attempt(revision)
+        signature = self.embedding_signature()
+        projections = {
+            str(row["id"]): self.projection(row, revision, signature)
+            for row in snapshot
+            if row["is_active"] and row["ancestors_active"]
+        }
+        current = self.aliases().get(self.alias)
+        if current and not COLLECTION.fullmatch(current):
+            raise DependencyUnavailable("Alias указывает за пределы коллекций таксономии")
+        target = self.target_collection(state, current, signature, force)
+        vector_count, payload_count, deleted = self.write_projection(target, signature, projections)
+        if self.embedding_signature(refresh=current != target) != signature:
+            raise DependencyUnavailable("Ревизия embedding изменилась до публикации индекса")
+        if current != target:
+            self.switch_alias(current, target)
+        previous = state.get("previous_collection_name")
+        replaced = next(
+            (name for name in (current, state.get("collection_name")) if name and name != target),
+            None,
+        )
+        self.finish_snapshot(
+            revision,
             collection_name=target,
-            embedding_model_revision=self.inference.embedding_revision,
+            previous_collection_name=replaced or previous,
+            embedding_model_revision=signature[0],
+            embedding_dimensions=signature[1],
             document_version=self.contract["category_document"]["template_version"],
             taxonomy_fingerprint=fingerprint(
                 {key: value[1]["document_sha256"] for key, value in projections.items()}
             ),
-            last_successful_reconciliation=now,
-            last_indexed_at=now,
-            last_error=None,
         )
+        if replaced and previous:
+            try:
+                self.discard_collection(previous, {target, replaced})
+            except DependencyUnavailable:
+                LOG.warning("Удаление устаревшего поколения индекса отложено")
         return {
             **self.status(),
-            "points": len(verified),
-            "upserted": len(changed),
-            "deleted": len(deleted),
+            "points": len(projections),
+            "upserted": vector_count + payload_count,
+            "embedded": vector_count,
+            "payload_updated": payload_count,
+            "deleted": deleted,
             "previous_collection": current,
         }
 
-    def search_projection(self) -> tuple[dict, dict]:
+    def search_projection(self) -> tuple[int, dict, dict]:
         """Привязывает карту узлов и непосредственных детей к текущей ревизии."""
         revision, rows = self.store.index_snapshot()
         with self.search_lock:
             if self.search_tree and self.search_tree[0] == revision:
-                return self.search_tree[1:]
+                return self.search_tree
             by_id, children = {}, defaultdict(list)
             for row in rows:
                 if not row["ancestors_active"] or row["review_status"] == "deprecated":
@@ -332,11 +539,11 @@ class CategoryIndex:
                 siblings.sort(key=lambda key: (by_id[key]["sort_order"], key))
             if self.search_tree is None or revision >= self.search_tree[0]:
                 self.search_tree = revision, by_id, children
-            return by_id, children
+            return revision, by_id, children
 
     def candidates(self, understanding: dict) -> tuple[list[dict], list[str]]:
         """Объединяет поиск с предками и ближайшими соседями из согласованного SQL-дерева."""
-        by_id, children = self.search_projection()
+        revision, by_id, children = self.search_projection()
         tokens = set(
             re.findall(
                 r"\w{3,}",
@@ -349,11 +556,18 @@ class CategoryIndex:
         lexical = [key for key in self.store.lexical_categories(tokens) if key in by_id]
         warnings, dense = [], []
         try:
-            state = self.status()
-            self.inference.ensure_revision(embedding=True)
+            with self.store.transaction() as unit:
+                state = self.read_state(unit)
+            signature = self.embedding_signature()
+            rebuilding = state.get("building_collection_name") not in {
+                None,
+                state.get("collection_name"),
+            }
             if (
-                state["status"] != "ready"
-                or state["embedding_model_revision"] != self.inference.embedding_revision
+                (state["status"] != "ready" and not rebuilding)
+                or state["indexed_revision"] != revision
+                or (state["embedding_model_revision"], state["embedding_dimensions"]) != signature
+                or not COLLECTION.fullmatch(state.get("collection_name") or "")
             ):
                 raise DependencyUnavailable("Векторная проекция недоступна")
             blank = "не указано"
@@ -366,9 +580,9 @@ class CategoryIndex:
             )
             result = self.request(
                 "POST",
-                f"/collections/{self.alias}/points/query",
+                f"/collections/{state['collection_name']}/points/query",
                 {
-                    "query": self.inference.embed([query])[0],
+                    "query": self.guarded_embedding([query], signature)[0],
                     "using": "dense",
                     "limit": 20,
                     "with_payload": False,
@@ -402,7 +616,7 @@ class CategoryIndex:
 
     def parent_candidates(self, candidates: list[dict]) -> list[dict]:
         """Собирает главные разделы и подходящих по глубине предков из SQL-проекции."""
-        by_id, children = self.search_projection()
+        _, by_id, children = self.search_projection()
         identifiers = dict.fromkeys(
             [
                 *children.get("None", ()),
