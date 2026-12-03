@@ -2054,7 +2054,7 @@ class CatalogImport:
             ):
                 path.unlink()
                 deleted += 1
-        return deleted
+        return deleted + self.source_import.cleanup()
 
     def create_category(self, values: dict, actor: str, key: str) -> dict:
         """Создаёт custom UUID после проверки родителя и точного sibling-дубликата."""

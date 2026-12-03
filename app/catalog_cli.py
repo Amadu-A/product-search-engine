@@ -31,6 +31,8 @@ def dispatch_catalog(args, settings) -> dict:
         if adapter is None:
             raise CatalogError("Неизвестный адаптер прайса")
         return parse_local(args.input, adapter)
+    if args.command == "source-accept" and not args.apply:
+        raise CatalogError("Для записи укажите --apply. Для проверки используйте source-parse.")
     if args.command == "import-file" and not args.apply:
         from app.infrastructure.catalog_formats import CatalogFileParser
 
@@ -51,6 +53,8 @@ def dispatch_catalog(args, settings) -> dict:
             "warnings": parsed.warnings,
         }
     service = build_catalog(settings)
+    if args.command == "source-accept":
+        return service.source_import.submit_local(args.source, args.input)
     if args.command == "ksr-import":
         return service.ksr.import_file(args.input, args.apply)
     if args.command == "ksr-index":

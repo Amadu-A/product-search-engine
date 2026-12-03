@@ -33,5 +33,7 @@ def build_catalog(settings: Settings | None = None, engine=None) -> CatalogImpor
         settings,
         ksr=KsrDirectory(store, index, inference, settings),
         supplier=http,
-        source_import=SourceImport(store, SourceStore(), source_adapters(http, settings), queue),
+        source_import=SourceImport(
+            store, SourceStore(), source_adapters(http, settings), queue, settings
+        ),
     )

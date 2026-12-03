@@ -19,11 +19,12 @@ from app.infrastructure.sources.santech.rules import (
     SERVICE,
     dates,
     identifier,
+    info_link,
     key,
     prices,
 )
 
-VERSION = "santech-xlsx-v1"
+VERSION = "santech-xlsx-v2"
 HEADER_SCAN_ROWS = 128
 
 
@@ -195,7 +196,10 @@ class SantechParser:
             invalid = (
                 not ens
                 or not values["name"]
-                or any(cell.data_type in {"f", "e"} for cell in fields.values())
+                or any(
+                    cell.data_type in {"f", "e"} and not (field == "info" and values["info_url"])
+                    for field, cell in fields.items()
+                )
                 or "invalid" in values["price_flags"].values()
             )
             signature = fingerprint({k: v for k, v in values.items() if k != "category_path"})
@@ -239,6 +243,7 @@ class SantechParser:
             "without_article": sum(not r["values"]["article"] for r in rows),
             "without_jde": sum(not r["values"]["jde_number"] for r in rows),
             "on_request": sum("on_request" in r["values"]["price_flags"].values() for r in rows),
+            "priced_rows": sum("numeric" in r["values"]["price_flags"].values() for r in rows),
         }
         return SourcePriceList(price_date, rows, groups, counts, issues, VERSION)
 
@@ -246,6 +251,7 @@ class SantechParser:
         """Сохраняет значения ячеек и нормализует только общеупотребительные поля."""
         raw = {key: json_value(cell.value) for key, cell in cells.items()}
         values = {key: normalize_text(raw.get(key)) for key in ("name", "unit", "brand", "info")}
+        values["info_url"] = info_link(raw.get("info"))
         for field in ("ens_number", "jde_number", "article"):
             values[field] = identifier(cells[field]) if field in cells else None
         flags = {}

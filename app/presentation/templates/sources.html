@@ -21,6 +21,8 @@
   <div class="toolbar">
     <label>Источник <select id="source-select" disabled><option value="">Выберите источник</option></select></label>
     <button type="button" class="button--primary" id="source-start" disabled>Скачать и разобрать</button>
+    <button type="button" id="source-upload" disabled>Загрузить прайс вручную</button>
+    <input type="file" id="source-input" accept=".xlsx" aria-label="Файл прайса Excel" hidden>
     <button type="button" id="source-stop" disabled>Остановить</button>
   </div>
   {% endif %}
@@ -51,6 +53,13 @@
   </div>
   <p id="source-progress-label"></p>
   <progress id="source-progress" max="4" value="0" aria-labelledby="source-progress-label"></progress>
+  <dl id="source-result-meta" class="planned__grid"></dl>
+  <section id="source-confirmation" class="status-message status-message--warning" hidden>
+    <h3>Проверка полноты</h3>
+    <ul id="source-comparison"></ul>
+    <button type="button" id="source-confirm">Принять проверенный прайс</button>
+    <button type="button" id="source-discard">Отклонить</button>
+  </section>
   <dl class="source-stats" id="source-stats"></dl>
   <div class="section-heading">
     <h3>События</h3><a id="source-report" href="#" hidden>Отчёт JSON</a>
@@ -70,6 +79,13 @@
     <label>Тип источника<select name="kind"><option value="price_file">Excel-прайс</option></select></label>
     <label>Адаптер получения и парсинга<select name="adapter_key" required></select></label>
     <label class="source-form__checkbox"><input type="checkbox" name="enabled" checked> Источник активен</label>
+    <label class="source-form__checkbox">
+      <input type="checkbox" name="respect_robots_txt" checked aria-describedby="source-robots-help">
+      Учитывать ограничения robots.txt
+    </label>
+    <p class="muted" id="source-robots-help">При отключении автоматическое получение публичного прайса
+      не блокируется правилами robots.txt. Используйте эту настройку для согласованных доверенных
+      источников с учётом условий использования сайта.</p>
     <p id="source-form-status" role="status" aria-live="polite"></p>
     <div class="toolbar">
       <button type="button" id="source-close">Отмена</button>

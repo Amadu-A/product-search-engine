@@ -30,14 +30,33 @@ class SourcePriceList:
     version: str
 
 
+@dataclass(frozen=True)
+class SourceDownload:
+    """Несёт адрес, валидаторы и результат условного получения Excel."""
+
+    url: str
+    etag: str | None = None
+    last_modified: str | None = None
+    not_modified: bool = False
+    http_status: int = 200
+
+
 class SourceAdapter(Protocol):
     """Разделяет скачивание и разбор, чтобы локальный файл проходил те же проверки."""
 
     name: str
     kind: str
 
-    def download(self, publication_url: str, target: Path, found: Callable[[str], None]) -> str:
-        """Записывает файл во временное хранилище и возвращает фактический URL."""
+    def download(
+        self,
+        publication_url: str,
+        target: Path,
+        found: Callable[[str], None],
+        *,
+        robots_exempt_hosts: frozenset[str] = frozenset(),
+        previous: SourceDownload | None = None,
+    ) -> SourceDownload:
+        """Записывает файл и возвращает его сетевые реквизиты."""
         ...
 
     def parse(self, path: Path, checkpoint: Callable[[], None]) -> SourcePriceList:

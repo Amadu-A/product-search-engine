@@ -3,14 +3,18 @@
 
 import hashlib
 import logging
+import os
 import shutil
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import perf_counter
-from uuid import uuid4
+from typing import BinaryIO
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
-from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.source_completeness import completeness
+from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
 from app.application.supplier_enrichment import supplier_url
 from app.domain.catalog import (
     CatalogError,
@@ -35,10 +39,15 @@ def digest(path: Path) -> str:
 class SourceImport:
     """Координирует конфигурацию, получение файла и транзакцию снимка."""
 
-    def __init__(self, store, repository, adapters, queue, root: Path = Path("data/sources")):
+    def __init__(
+        self, store, repository, adapters, queue, settings, root: Path = Path("data/sources")
+    ):
         """Получает существующее хранилище, очередь и реестр адаптеров."""
         self.store, self.repository, self.adapters, self.queue = store, repository, adapters, queue
         self.root = root
+        self.staging = settings.upload_dir / "supplier-prices"
+        self.max_bytes = settings.upload_max_bytes
+        self.ttl = settings.upload_ttl_seconds
 
     def configuration(self, values: dict) -> dict:
         """Проверяет адреса, тип и доступный адаптер до записи в SQL."""
@@ -49,7 +58,13 @@ class SourceImport:
         home, publication = (supplier_url(values[key]) for key in ("base_url", "publication_url"))
         if not name or not home or not publication:
             raise CatalogError("Укажите название и два корректных публичных HTTPS-адреса")
-        return {**values, "name": name, "base_url": home, "publication_url": publication}
+        return {
+            **values,
+            "name": name,
+            "base_url": home,
+            "publication_url": publication,
+            "respect_robots_txt": values.get("respect_robots_txt", True),
+        }
 
     def read_source(self, unit, source_id, *, lock=False) -> dict:
         """Получает только управляемый источник прайса, не архив импорта."""
@@ -71,6 +86,8 @@ class SourceImport:
                     last_job=job,
                     last_run=run,
                     last_snapshot=versions[0] if versions else None,
+                    last_successful_check=self.repository.latest_successful_check(unit, source_id),
+                    last_error=self.repository.latest_error(unit, source_id),
                 )
         adapters = [
             {"key": key, "name": adapter.name, "kind": adapter.kind}
@@ -97,20 +114,119 @@ class SourceImport:
                 )
             return json_value(unit.get("sources", source_id))
 
-    def submit(self, source_id, mode: str) -> dict:
+    def staged_path(self, run_id) -> Path:
+        """Выводит имя безопасного файла из UUID запуска, игнорируя имя пользователя."""
+        return self.staging / f"{UUID(str(run_id))}.xlsx"
+
+    def stage(self, run_id, stream: BinaryIO) -> tuple[int, str]:
+        """Ограничивает загрузку и публикует файл целиком на общем томе API и worker."""
+        self.staging.mkdir(parents=True, exist_ok=True)
+        checksum, size = hashlib.sha256(), 0
+        with NamedTemporaryFile(dir=self.staging, suffix=".part", delete=False) as target:
+            temporary = Path(target.name)
+            try:
+                while chunk := stream.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > self.max_bytes:
+                        raise SourceFormatError("Превышен лимит размера XLSX")
+                    target.write(chunk)
+                    checksum.update(chunk)
+                if not size:
+                    raise SourceFormatError("Файл прайса пуст")
+                target.flush()
+                os.fsync(target.fileno())
+                target.close()
+                temporary.replace(self.staged_path(run_id))
+            finally:
+                target.close()
+                temporary.unlink(missing_ok=True)
+        return size, checksum.hexdigest()
+
+    def submit(
+        self, source_id, mode: str, *, stream: BinaryIO | None = None, filename: str = ""
+    ) -> dict:
         """Размещает ручную проверку или принятие в общей очереди."""
         with self.store.transaction() as unit:
             source = self.read_source(unit, source_id, lock=True)
             if not source["enabled"] or source["access_policy"] == "blocked":
                 raise ConflictError("Источник отключён")
-            job = self.repository.queue(unit, source, mode)
+            upload = None
+            if stream is not None:
+                if mode != "import" or Path(filename).suffix.lower() != ".xlsx":
+                    raise SourceFormatError("Для ручной загрузки выберите файл XLSX")
+                upload = {
+                    "original_filename": filename.replace("\\", "/").split("/")[-1][:200],
+                    "received_at": datetime.now(UTC).isoformat(),
+                }
+            job = self.repository.queue(unit, source, mode, upload)
+            if stream is not None:
+                run_id = job["supplier_run_id"]
+                size, sha = self.stage(run_id, stream)
+                run = unit.get("source_runs", run_id)
+                unit.update(
+                    "source_runs",
+                    run_id,
+                    input_sha256=sha,
+                    counters={**run["counters"], "bytes": size, "sha256": sha},
+                )
+        self.notify(job["id"])
+        return self.report(job["id"])
+
+    def submit_local(self, source_key: str, path: Path) -> dict:
+        """Использует ту же ручную очередь из CLI без обращения к сайту."""
+        with self.store.transaction() as unit:
+            sources = unit.all("sources", source_key=source_key)
+            if not sources:
+                raise CatalogError("Источник прайса не найден")
+        with path.open("rb") as stream:
+            return self.submit(sources[0]["id"], "import", stream=stream, filename=path.name)
+
+    def notify(self, job_id) -> None:
+        """Передаёт уже зафиксированное задание существующему worker."""
         try:
-            self.queue.publish(str(job["id"]))
+            self.queue.publish(str(job_id))
         except DependencyUnavailable:
             logging.getLogger(__name__).warning(
                 "Задание поставщика сохранено для повторной доставки"
             )
-        return self.report(job["id"])
+
+    def confirm(self, job_id, sha256: str) -> dict:
+        """Одобряет ровно проверенный файл и действовавший при сравнении снимок."""
+        with self.store.transaction() as unit:
+            report = self.repository.report(unit, job_id)
+            source = self.read_source(unit, report["source"]["id"], lock=True)
+            job = unit.get("ingest_jobs", job_id, lock=True)
+            run = unit.get("source_runs", report["run"]["id"])
+            counters = run["counters"]
+            if not source["enabled"] or source["access_policy"] == "blocked":
+                raise ConflictError("Источник отключён")
+            if (
+                job["status"] != "completed_with_issues"
+                or counters.get("result") != "confirmation_required"
+                or counters.get("sha256") != sha256
+                or not self.staged_path(run["id"]).is_file()
+            ):
+                raise ConflictError("Файл ожидающей версии недоступен или изменился")
+            if self.repository.latest_job(unit, source["id"], active=True):
+                raise ConflictError("Источник уже проверяется или обновляется")
+            counters["confirmation"] = {
+                "sha256": sha256,
+                "baseline_id": counters["completeness"]["baseline_id"],
+                "confirmed_at": datetime.now(UTC).isoformat(),
+            }
+            unit.update(
+                "source_runs", run["id"], status="pending", finished_at=None, counters=counters
+            )
+            unit.update(
+                "ingest_jobs",
+                job["id"],
+                status="queued",
+                finished_at=None,
+                cancel_requested=False,
+            )
+            unit.event(job["id"], "source.confirmed", "Оператор подтвердил проверенный прайс")
+        self.notify(job_id)
+        return self.report(job_id)
 
     def report(self, job_id) -> dict:
         """Возвращает фактические результаты и события сохранённого запуска."""
@@ -140,13 +256,23 @@ class SourceImport:
             job = unit.get("ingest_jobs", job_id, lock=True)
             if job["operation"] != "source":
                 raise CatalogError("Задание не относится к источнику прайса")
-            if job["status"] == "queued":
+            if job["status"] == "queued" or job["status"] == "completed_with_issues":
                 run = unit.get("source_runs", job["supplier_run_id"])
                 self.finish(unit, job, run, "canceled", {**run["counters"], "result": "canceled"})
             elif job["status"] == "running":
                 unit.update("ingest_jobs", job_id, status="cancel_requested", cancel_requested=True)
                 unit.event(job["id"], "source.stopping", "Запрошена остановка получения прайса")
-        return self.report(job_id)
+        result = self.report(job_id)
+        if result["job"]["status"] == "canceled":
+            self.discard_staged(result["run"]["id"])
+        return result
+
+    def discard_staged(self, run_id) -> None:
+        """Удаляет файл завершённой загрузки или оставляет его плановой очистке."""
+        try:
+            self.staged_path(run_id).unlink(missing_ok=True)
+        except OSError:
+            logging.getLogger(__name__).warning("Отложено удаление файла загрузки прайса")
 
     def progress(self, job_id, run_id, step, counters, message) -> None:
         """Проверяет отмену и публикует этап одной транзакцией."""
@@ -167,7 +293,9 @@ class SourceImport:
     def finish(self, unit, job: dict, run: dict, status: str, counters: dict) -> None:
         """Фиксирует результат задания и журнала поставщика в одном коммите."""
         now = datetime.now(UTC)
-        run_status = "cancelled" if status == "canceled" else status
+        run_status = {"canceled": "cancelled", "completed_with_issues": "completed"}.get(
+            status, status
+        )
         reason = counters.get("reason")
         unit.update(
             "source_runs",
@@ -183,7 +311,9 @@ class SourceImport:
             job["id"],
             status=status,
             finished_at=now,
-            processed_count=4 if status == "completed" else job["processed_count"],
+            processed_count=4
+            if status in {"completed", "completed_with_issues"}
+            else job["processed_count"],
             error_count=int(status == "failed"),
         )
         unit.event(job["id"], "source." + status, reason or "Операция поставщика завершена")
@@ -191,16 +321,18 @@ class SourceImport:
     def draft_check(self, values: dict) -> dict:
         """Проверяет ещё не сохранённые настройки без принятия версии."""
         config = self.configuration(values)
+        if not config["respect_robots_txt"]:
+            raise CatalogError("Сохраните источник, затем проверьте его с выбранной политикой")
         adapter = self.adapters[config["adapter_key"]]
         with TemporaryDirectory(dir=Path(".tmp/temp")) as folder:
             path = Path(folder) / "price.xlsx"
-            url = adapter.download(config["publication_url"], path, lambda _: None)
+            downloaded = adapter.download(config["publication_url"], path, lambda _: None)
             result = adapter.parse(path, noop)
             if result.statistics["errors"]:
                 raise SourceFormatError("В прайсе есть ошибки строк или конфликтующие ЕНС")
             return json_value(
                 {
-                    "download_url": url,
+                    "download_url": downloaded.url,
                     "price_date": result.price_date,
                     "statistics": result.statistics,
                     "size": path.stat().st_size,
@@ -221,7 +353,11 @@ class SourceImport:
 
     def run(self, job: dict, run: dict, source: dict) -> None:
         """Сохраняет точную причину сбоя и оставляет принятый каталог доступным."""
-        counters = {**run["counters"], "timings": {}}
+        counters = {**run["counters"]}
+        counters.pop("reason", None)
+        counters["timings"] = (
+            dict(counters.get("timings", {})) if counters.get("confirmation") else {}
+        )
         try:
             with TemporaryDirectory(dir=Path(".tmp/temp")) as folder:
                 self.retrieve(job, run, source, counters, Path(folder) / "price.xlsx")
@@ -265,12 +401,36 @@ class SourceImport:
                             "reason": "Не удалось сохранить результат прайса",
                         },
                     )
+        finally:
+            with self.store.transaction() as unit:
+                status = unit.get("ingest_jobs", job["id"])["status"]
+            if status in {"completed", "failed", "canceled"}:
+                self.discard_staged(run["id"])
 
-    def retrieve(self, job, run, source, counters, path) -> None:
-        """Получает, разбирает и при ручном запуске принимает проверенную версию."""
+    def acquire(self, job, run, counters, path, baseline) -> Path | None:
+        """Получает общий вход парсера или завершает подтверждённое HTTP 304."""
         jid, rid = job["id"], run["id"]
+        if counters.get("acquisition") == "manual" or counters.get("confirmation"):
+            local = self.staged_path(rid)
+            if not local.is_file() or digest(local) != counters["sha256"]:
+                raise SourceFormatError("Сохранённый файл отсутствует или не совпадает по SHA-256")
+            self.progress(jid, rid, 2, counters, "Проверяю сохранённый Excel")
+            return local
+
         adapter = self.adapters[counters["adapter"]]
         self.progress(jid, rid, 0, counters, "Получаю страницу публикации")
+        exempt = frozenset()
+        if not counters.get("respect_robots_txt", True):
+            exempt = frozenset(
+                urlsplit(counters[key]).hostname for key in ("base_url", "publication_url")
+            )
+            with self.store.transaction() as unit:
+                unit.event(
+                    jid,
+                    "source.robots_exception",
+                    "Применено индивидуальное исключение robots.txt",
+                    data={"hosts": sorted(exempt)},
+                )
 
         def found(url: str) -> None:
             """Сохраняет URL, в том числе если отдельный Excel будет недоступен."""
@@ -278,33 +438,100 @@ class SourceImport:
             self.progress(jid, rid, 1, counters, "Найдена ссылка на Excel")
 
         started = perf_counter()
+        previous = None
+        if baseline and baseline["validator_url"]:
+            previous = SourceDownload(
+                baseline["validator_url"], baseline["etag"], baseline["last_modified"]
+            )
         try:
-            url = adapter.download(counters["publication_url"], path, found)
+            received = adapter.download(
+                counters["publication_url"],
+                path,
+                found,
+                robots_exempt_hosts=exempt,
+                previous=previous,
+            )
         finally:
             counters["timings"]["download_seconds"] = round(perf_counter() - started, 3)
+        if received.not_modified:
+            if previous is None or not (previous.etag or previous.last_modified):
+                raise SourceAccessError("HTTP 304 получен без валидатора принятого снимка")
+            counters.update(download_url=received.url, http_not_modified=True, http_status=304)
+            self.finish_unchanged(job, run, counters, baseline)
+            return None
         size, sha = path.stat().st_size, digest(path)
-        downloaded = datetime.now(UTC)
         counters.update(
-            download_url=url, downloaded_at=downloaded.isoformat(), bytes=size, sha256=sha
+            download_url=received.url,
+            received_at=datetime.now(UTC).isoformat(),
+            bytes=size,
+            sha256=sha,
+            etag=received.etag,
+            last_modified=received.last_modified,
+            http_status=received.http_status,
         )
         self.progress(jid, rid, 2, counters, "Excel получен, проверяю формат и содержимое")
+        return path
+
+    def finish_unchanged(self, job, run, counters, snapshot, *, update_validators=False) -> None:
+        """Сохраняет повтор операции без нового снимка и с проверкой отмены."""
+        counters.update(
+            result="unchanged",
+            snapshot_id=str(snapshot["id"]),
+            sha256=snapshot["content_sha256"],
+            statistics=snapshot["statistics"],
+            price_date=snapshot["price_date"].isoformat(),
+        )
         with self.store.transaction() as unit:
-            old = unit.all("source_catalog_snapshots", source_id=source["id"], content_sha256=sha)
-            if old:
-                row = old[0]
-                counters.update(
-                    result="unchanged",
-                    snapshot_id=str(row["id"]),
-                    statistics=row["statistics"],
-                    price_date=row["price_date"].isoformat(),
+            fresh = unit.get("ingest_jobs", job["id"], lock=True)
+            if fresh["cancel_requested"]:
+                raise SourceCanceled
+            if update_validators:
+                unit.update(
+                    "source_catalog_snapshots",
+                    snapshot["id"],
+                    validator_url=counters["download_url"],
+                    etag=counters["etag"],
+                    last_modified=counters["last_modified"],
                 )
-                fresh = unit.get("ingest_jobs", jid, lock=True)
-                if fresh["cancel_requested"]:
-                    raise SourceCanceled
-                self.finish(unit, fresh, run, "completed", counters)
-                return
+            self.finish(unit, fresh, run, "completed", counters)
+
+    def compare(self, baseline, result) -> dict:
+        """Сопоставляет поставку с действующим прайсом по всем группам и первичным кодам."""
+        with self.store.transaction() as unit:
+            previous = unit.get("source_catalog_snapshots", baseline["id"])
+            ens, jde = self.repository.identifiers(unit, baseline["id"])
+            if "priced_rows" not in previous["statistics"]:
+                previous["statistics"]["priced_rows"] = self.repository.priced_rows(
+                    unit, baseline["id"]
+                )
+        return completeness(result, previous, ens, jde)
+
+    def retrieve(self, job, run, source, counters, path) -> None:
+        """Обрабатывает ручной и автоматический файл общим парсером и публикацией."""
+        jid, rid = job["id"], run["id"]
+        with self.store.transaction() as unit:
+            versions = self.repository.snapshots(unit, source["id"], limit=1)
+        baseline = versions[0] if versions else None
+        path = self.acquire(job, run, counters, path, baseline)
+        if path is None:
+            return
+        with self.store.transaction() as unit:
+            old = unit.all(
+                "source_catalog_snapshots",
+                source_id=source["id"],
+                content_sha256=counters["sha256"],
+            )
+        if old:
+            self.finish_unchanged(
+                job,
+                run,
+                counters,
+                old[0],
+                update_validators=counters.get("acquisition") != "manual",
+            )
+            return
         started = perf_counter()
-        result = adapter.parse(path, lambda: self.checkpoint(jid))
+        result = self.adapters[counters["adapter"]].parse(path, lambda: self.checkpoint(jid))
         counters["timings"]["parse_seconds"] = round(perf_counter() - started, 3)
         counters.update(
             statistics=result.statistics,
@@ -315,35 +542,83 @@ class SourceImport:
         if result.statistics["errors"]:
             raise SourceFormatError("Прайс содержит ошибочные строки или конфликтующие ЕНС")
         self.progress(jid, rid, 3, counters, "Прайс разобран, проверены группы и повторы ЕНС")
-        metadata = {
-            "content_sha256": sha,
-            "file_size": size,
-            "downloaded_at": downloaded,
-            "publication_url": counters["publication_url"],
-            "download_url": url,
-        }
+        if baseline:
+            started = perf_counter()
+            counters["completeness"] = self.compare(baseline, result)
+            counters["timings"]["comparison_seconds"] = round(perf_counter() - started, 3)
         if counters["mode"] == "check":
             with self.store.transaction() as unit:
                 fresh = unit.get("ingest_jobs", jid, lock=True)
                 if fresh["cancel_requested"]:
                     raise SourceCanceled
                 self.finish(unit, fresh, run, "completed", {**counters, "result": "checked"})
-        else:
-            self.accept(job, run, source, counters, path, metadata, result)
+            return
+        comparison = counters.get("completeness", {})
+        approval = counters.get("confirmation") or {}
+        if comparison.get("reasons") and (
+            approval.get("baseline_id") != comparison["baseline_id"]
+            or approval.get("sha256") != counters["sha256"]
+        ):
+            self.hold(job, run, counters, path)
+            return
+        self.accept(
+            job,
+            run,
+            source,
+            counters,
+            path,
+            {
+                "content_sha256": counters["sha256"],
+                "file_size": counters["bytes"],
+                "downloaded_at": datetime.fromisoformat(counters["received_at"]),
+                "publication_url": counters["publication_url"],
+                "download_url": counters.get("download_url"),
+                "acquisition": counters.get("acquisition", "automatic"),
+                "validator_url": counters.get("download_url"),
+                "etag": counters.get("etag"),
+                "last_modified": counters.get("last_modified"),
+            },
+            result,
+        )
+
+    def hold(self, job, run, counters, path: Path) -> None:
+        """Удерживает подозрительный файл на общем томе до подтверждения."""
+        if path != self.staged_path(run["id"]):
+            with path.open("rb") as stream:
+                _, checksum = self.stage(run["id"], stream)
+            if checksum != counters["sha256"]:
+                raise SourceFormatError("Прайс изменился до сохранения на проверку")
+        with self.store.transaction() as unit:
+            fresh = unit.get("ingest_jobs", job["id"], lock=True)
+            if fresh["cancel_requested"]:
+                raise SourceCanceled
+            self.finish(
+                unit,
+                fresh,
+                run,
+                "completed_with_issues",
+                {
+                    **counters,
+                    "result": "confirmation_required",
+                    "reason": "Прайс требует подтверждения полноты",
+                },
+            )
 
     def accept(self, job, run, source, counters, path, metadata, result) -> None:
         """Публикует полную версию атомарно по SQL, затем освобождает старые файлы."""
         start = perf_counter()
         with self.store.transaction() as unit:
-            fresh = unit.get("ingest_jobs", job["id"], lock=True)
-            if fresh["cancel_requested"]:
-                raise SourceCanceled
-            file = self.keep_file(
-                source["source_key"], path, result.price_date, metadata["content_sha256"]
+            file = self.file_destination(
+                source["source_key"], result.price_date, metadata["content_sha256"]
             )
             snapshot = self.repository.save(
                 unit, source, run, {**metadata, "file_name": file.name}, result
             )
+            # При записи строк остаются доступны сигнал worker и остановка задания.
+            fresh = unit.get("ingest_jobs", job["id"], lock=True)
+            if fresh["cancel_requested"]:
+                raise SourceCanceled
+            self.keep_file(path, file, metadata["content_sha256"])
             counters["timings"]["save_seconds"] = round(perf_counter() - start, 3)
             self.finish(
                 unit,
@@ -359,28 +634,65 @@ class SourceImport:
             )
         self.rotate(source)
 
-    def keep_file(self, key, original: Path, price_date, sha) -> Path:
-        """Сохраняет исходный Excel, защищая разные версии с одной датой."""
+    def file_destination(self, key, price_date, sha: str) -> Path:
+        """Различает разные версии прайса с одинаковой датой."""
         folder = self.root / key
-        folder.mkdir(parents=True, exist_ok=True)
         prefix = f"catalog_{price_date:%Y%m%d}"
         dest = folder / f"{prefix}.xlsx"
         if dest.exists() and digest(dest) != sha:
             dest = folder / f"{prefix}_{sha}.xlsx"
+        return dest
+
+    def keep_file(self, original: Path, dest: Path, sha: str) -> None:
+        """Атомарно публикует проверенный Excel после записи строк в транзакции."""
         if dest.exists():
             if digest(dest) == sha:
-                return dest
+                return
             raise SourceFormatError("Имя сохранения уже занято другой версией")
-        created = False
-        try:
-            with original.open("rb") as source, dest.open("xb") as target:
-                created = True
-                shutil.copyfileobj(source, target)
-        except OSError:
-            if created:
-                dest.unlink()
-            raise
-        return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as target:
+            temporary = Path(target.name)
+            try:
+                with original.open("rb") as source:
+                    shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+                target.close()
+                temporary.replace(dest)
+            finally:
+                target.close()
+                temporary.unlink(missing_ok=True)
+
+    def cleanup(self) -> int:
+        """Обслуживает просроченные загрузки, оставляя очередь и файлы рабочих задач."""
+        cutoff = datetime.now(UTC) - timedelta(seconds=self.ttl)
+        removed = 0
+        for path in self.staging.glob("*"):
+            try:
+                if datetime.fromtimestamp(path.stat().st_mtime, UTC) >= cutoff:
+                    continue
+            except FileNotFoundError:
+                continue
+            if path.suffix == ".xlsx":
+                try:
+                    run_id = UUID(path.stem)
+                except ValueError:
+                    continue
+                with self.store.transaction() as unit:
+                    jobs = [
+                        unit.get("ingest_jobs", row["id"], lock=True)
+                        for row in unit.all("ingest_jobs", supplier_run_id=run_id)
+                    ]
+                    if any(
+                        job["status"] in {"queued", "running", "cancel_requested"} for job in jobs
+                    ):
+                        continue
+                    path.unlink(missing_ok=True)
+                    removed += 1
+            elif path.suffix == ".part":
+                path.unlink(missing_ok=True)
+                removed += 1
+        return removed
 
     def rotate(self, source: dict) -> None:
         """Удаляет только известные SQL старые Excel, не затрагивая историю и локальные файлы."""

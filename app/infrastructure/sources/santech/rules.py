@@ -5,6 +5,8 @@ import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
+from app.application.supplier_enrichment import supplier_url
+
 HEADER_ALIASES = {
     "ens_number": ("Номер ЕНС", "ЕНС", "ENS", "ENS number", "Код ЕНС"),
     "jde_number": ("Номер JDE", "JDE", "Код JDE"),
@@ -27,6 +29,13 @@ SERVICE = re.compile(
 )
 DATE = re.compile(r"(?<!\d)(\d{2}[./-]\d{2}[./-]\d{4}|\d{4}-\d{2}-\d{2})(?!\d)")
 ON_REQUEST = {"по запросу", "цена по запросу", "уточняйте"}
+HYPERLINK = re.compile(r'^=HYPERLINK\(\s*"((?:[^"]|"")*)"\s*[,;]\s*"(?:[^"]|"")*"\s*\)$', re.I)
+
+
+def info_link(value) -> str | None:
+    """Читает только буквальный адрес HYPERLINK, без выполнения формул и перехода."""
+    match = HYPERLINK.fullmatch(value) if isinstance(value, str) else None
+    return supplier_url(match[1].replace('""', '"')) if match else None
 
 
 def key(value) -> str:

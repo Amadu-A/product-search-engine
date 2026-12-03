@@ -37,17 +37,77 @@ class SourceStore:
         return dict(row) if row else None
 
     def snapshots(self, unit, source_id, *, files_only=False, limit=20) -> list[dict]:
-        """Возвращает версии по времени принятия без тяжёлого дерева в списке."""
+        """Возвращает актуальные версии по дате прайса, затем получения."""
         snapshots = unit.table("source_catalog_snapshots")
         query = (
             sa.select(*(c for c in snapshots.c if c.name != "groups"))
             .where(snapshots.c.source_id == source_id)
-            .order_by(snapshots.c.downloaded_at.desc(), snapshots.c.id.desc())
+            .order_by(
+                snapshots.c.price_date.desc(),
+                snapshots.c.downloaded_at.desc(),
+                snapshots.c.id.desc(),
+            )
             .limit(limit)
         )
         if files_only:
             query = query.where(snapshots.c.file_name.is_not(None))
         return [dict(row) for row in unit.connection.execute(query).mappings()]
+
+    def latest_successful_check(self, unit, source_id):
+        """Читает время последней проверки, прошедшей скачивание и валидацию."""
+        runs = unit.table("source_runs")
+        query = (
+            sa.select(runs.c.finished_at)
+            .where(
+                runs.c.source_id == source_id,
+                runs.c.status == "completed",
+                runs.c.counters["mode"].astext == "check",
+                runs.c.counters["result"].astext.in_(["checked", "unchanged"]),
+            )
+            .order_by(runs.c.finished_at.desc())
+            .limit(1)
+        )
+        return unit.connection.scalar(query)
+
+    def latest_error(self, unit, source_id) -> str | None:
+        """Сохраняет видимость последней ошибки после удачных операций."""
+        runs = unit.table("source_runs")
+        query = (
+            sa.select(runs.c.counters["reason"].astext)
+            .where(runs.c.source_id == source_id, runs.c.status == "failed")
+            .order_by(runs.c.finished_at.desc())
+            .limit(1)
+        )
+        return unit.connection.scalar(query)
+
+    def identifiers(self, unit, snapshot_id) -> tuple[set[str], set[str]]:
+        """Читает первичные ЕНС и JDE для сравнения состава с последним снимком."""
+        rows = unit.table("source_catalog_rows")
+        query = sa.select(rows.c.ens_number, rows.c.jde_number).where(
+            rows.c.snapshot_id == snapshot_id, rows.c.is_primary
+        )
+        ens, jde = set(), set()
+        for number, extra in unit.connection.execute(query):
+            ens.add(number)
+            if extra:
+                jde.add(extra)
+        return ens, jde
+
+    def priced_rows(self, unit, snapshot_id) -> int:
+        """Возвращает наличие числовой цены для снимков со старой статистикой."""
+        rows, norm = (unit.table(name) for name in ("source_catalog_rows", "normalized_records"))
+        flags = norm.c.attributes["fields"]["price_flags"]
+        return unit.connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(rows.join(norm, rows.c.normalized_id == norm.c.id))
+            .where(
+                rows.c.snapshot_id == snapshot_id,
+                sa.or_(
+                    flags["price_with_vat"].astext == "numeric",
+                    flags["price_without_vat"].astext == "numeric",
+                ),
+            )
+        )
 
     def rows(self, unit, snapshot_id, offset, limit, ens=None, jde=None) -> list[dict]:
         """Возвращает исторический состав и дословные ячейки с исходной группой."""
@@ -134,7 +194,7 @@ class SourceStore:
             unit.connection.execute(items.insert(), links)
         return snapshot
 
-    def queue(self, unit, source: dict, mode: str) -> dict:
+    def queue(self, unit, source: dict, mode: str, upload: dict | None = None) -> dict:
         """Привязывает запуск к общей очереди без параллельных операций одного источника."""
         if self.latest_job(unit, source["id"], active=True):
             raise ConflictError("Источник уже проверяется или обновляется")
@@ -145,8 +205,12 @@ class SourceStore:
             status="pending",
             counters={
                 "mode": mode,
+                "acquisition": "manual" if upload else "automatic",
+                "base_url": source["base_url"],
                 "publication_url": source["publication_url"],
                 "adapter": source["adapter_key"],
+                "respect_robots_txt": source["respect_robots_txt"],
+                **(upload or {}),
             },
         )
         job = unit.add(

@@ -401,6 +401,8 @@ class SupplierPages:
         delay=0,
         allowed_types=None,
         output=None,
+        conditional=None,
+        metadata=None,
     ) -> tuple[bytes, str | None]:
         """Ограничивает каждый запрос и возвращает переход для отдельной проверки."""
         time.sleep(max(0, max(self.interval, delay) - (time.monotonic() - self.last_request)))
@@ -414,6 +416,8 @@ class SupplierPages:
                 html_only=html_only,
                 allowed_types=allowed_types,
                 output=output,
+                conditional=conditional,
+                metadata=metadata,
             )
         finally:
             self.last_request = time.monotonic()
@@ -428,6 +432,8 @@ class SupplierPages:
         html_only: bool,
         allowed_types=None,
         output=None,
+        conditional=None,
+        metadata=None,
     ) -> tuple[bytes, str | None]:
         """Читает ответ с закреплённым IP, исходным Host и проверяемым именем TLS."""
         deadline = time.monotonic() + self.timeout
@@ -438,6 +444,7 @@ class SupplierPages:
                 "Host": url.netloc.decode("ascii"),
                 "User-Agent": AGENT,
                 "Accept-Encoding": "identity",
+                **(conditional or {}),
             },
             extensions={"sni_hostname": url.host},
         ) as response:
@@ -447,7 +454,16 @@ class SupplierPages:
                 if not target:
                     raise UnsafeSupplierAddress("Недопустимый адрес перенаправления")
                 return b"", target
+            if response.status_code == 304 and conditional and metadata is not None:
+                metadata.update(not_modified=True, http_status=304)
+                return b"", None
             response.raise_for_status()
+            if metadata is not None:
+                metadata.update(
+                    http_status=response.status_code,
+                    etag=response.headers.get("etag", "")[:512] or None,
+                    last_modified=response.headers.get("last-modified", "")[:128] or None,
+                )
             mime = response.headers.get("content-type", "").split(";", 1)[0].lower()
             allowed = allowed_types or (
                 {"text/html", "application/xhtml+xml"} if html_only else {"text/plain"}
@@ -496,7 +512,17 @@ class SupplierPages:
         raise UnsafeSupplierAddress("Лимит перенаправлений robots.txt исчерпан")
 
     def read_public(
-        self, url: str, *, allowed_types=None, output=None, limit=None
+        self,
+        url: str,
+        *,
+        allowed_types=None,
+        output=None,
+        limit=None,
+        robots_exempt_hosts: frozenset[str] = frozenset(),
+        conditional_url: str | None = None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        metadata: dict | None = None,
     ) -> tuple[bytes, str]:
         """Читает публичный HTTPS-документ в память или поток с общей проверкой robots и DNS."""
         current = supplier_url(url)
@@ -515,7 +541,11 @@ class SupplierPages:
             for _ in range(MAX_REDIRECTS + 1):
                 page = httpx.URL(current)
                 address = self._address(page)
-                permitted, delay = self._robots(client, page, address)
+                permitted, delay = (
+                    (True, 0)
+                    if page.host in robots_exempt_hosts
+                    else self._robots(client, page, address)
+                )
                 if not permitted:
                     raise UnsafeSupplierAddress("robots.txt запрещает загрузку")
                 if delay > 10:
@@ -529,6 +559,17 @@ class SupplierPages:
                     delay=delay,
                     allowed_types=allowed_types,
                     output=output,
+                    conditional={
+                        name: value
+                        for name, value in (
+                            ("If-None-Match", etag),
+                            ("If-Modified-Since", last_modified),
+                        )
+                        if value and value.isascii() and value.isprintable()
+                    }
+                    if conditional_url and page == httpx.URL(conditional_url)
+                    else None,
+                    metadata=metadata,
                 )
                 if not target:
                     return body, current

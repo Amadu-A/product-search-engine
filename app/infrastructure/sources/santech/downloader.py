@@ -8,7 +8,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 import httpx
 from lxml import etree, html
 
-from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
 from app.application.supplier_enrichment import supplier_url
 from app.infrastructure.sources.santech.rules import LINK_TEXT, key
 from app.infrastructure.supplier_pages import UnsafeSupplierAddress
@@ -49,17 +49,34 @@ class SantechDownloader:
         self.http = http
         self.max_size = max_size
 
-    def download(self, url: str, path: Path, found: Callable[[str], None]) -> str:
+    def download(
+        self,
+        url: str,
+        path: Path,
+        found: Callable[[str], None],
+        *,
+        robots_exempt_hosts: frozenset[str] = frozenset(),
+        previous: SourceDownload | None = None,
+    ) -> SourceDownload:
         """Пишет ответ порциями и сообщает оператору найденную ссылку до загрузки."""
         try:
-            body, origin = self.http.read_public(url)
+            body, origin = self.http.read_public(url, robots_exempt_hosts=robots_exempt_hosts)
             price = price_link(body, origin)
             found(price)
+            metadata = {}
             with path.open("wb") as output:
                 _, final = self.http.read_public(
-                    price, allowed_types=EXCEL_TYPES, output=output, limit=self.max_size
+                    price,
+                    allowed_types=EXCEL_TYPES,
+                    output=output,
+                    limit=self.max_size,
+                    robots_exempt_hosts=robots_exempt_hosts,
+                    conditional_url=previous.url if previous else None,
+                    etag=previous.etag if previous else None,
+                    last_modified=previous.last_modified if previous else None,
+                    metadata=metadata,
                 )
-            return final
+            return SourceDownload(final, **metadata)
         except UnsafeSupplierAddress as error:
             raise SourceAccessError(str(error)) from error
         except httpx.HTTPStatusError as error:
@@ -67,6 +84,8 @@ class SantechDownloader:
                 f"Поставщик вернул HTTP {error.response.status_code}"
             ) from error
         except (httpx.HTTPError, OSError) as error:
-            raise SourceAccessError("Не удалось получить прайс поставщика") from error
+            raise SourceAccessError(
+                f"Не удалось получить прайс поставщика ({type(error).__name__})"
+            ) from error
         except ValueError as error:
             raise SourceFormatError(str(error)) from error

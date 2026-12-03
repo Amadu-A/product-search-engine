@@ -4,7 +4,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, File, Query, UploadFile
 from pydantic import BaseModel, Field
 
 
@@ -17,6 +17,13 @@ class SourceInput(BaseModel):
     kind: Literal["price_file"]
     adapter_key: str = Field(min_length=1, max_length=64)
     enabled: bool = True
+    respect_robots_txt: bool = True
+
+
+class SourceConfirmation(BaseModel):
+    """Точная контрольная сумма подтверждаемого оператором файла."""
+
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 def source_routes(service) -> APIRouter:
@@ -48,6 +55,16 @@ def source_routes(service) -> APIRouter:
         """Отправляет проверку или получение прайса существующему worker."""
         return service.submit(source_id, mode)
 
+    @router.post("/supplier-sources/{source_id}/upload", status_code=202)
+    def upload(source_id: UUID, file: Annotated[UploadFile, File()]):
+        """Выбирает тот же сценарий приёма с входом из ручной загрузки."""
+        try:
+            return service.submit(
+                source_id, "import", stream=file.file, filename=file.filename or ""
+            )
+        finally:
+            file.file.close()
+
     @router.get("/supplier-jobs/{job_id}")
     def report(job_id: UUID):
         """Показывает результат и события, сохранённые вне браузера."""
@@ -57,6 +74,11 @@ def source_routes(service) -> APIRouter:
     def stop(job_id: UUID):
         """Запрашивает остановку операции поставщика."""
         return service.stop(job_id)
+
+    @router.post("/supplier-jobs/{job_id}/confirm", status_code=202)
+    def confirm(job_id: UUID, value: SourceConfirmation):
+        """Возвращает проверенную оператором версию в общую очередь."""
+        return service.confirm(job_id, value.sha256)
 
     @router.get("/supplier-sources/{source_id}/snapshots")
     def versions(source_id: UUID):

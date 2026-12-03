@@ -30,6 +30,7 @@
 .source-form .toolbar { justify-content: flex-end; }
 #source-fields div { padding: 4px 0 8px; border-bottom: 1px solid var(--line); }
 #source-fields dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+#source-result-meta dd { margin: 4px 0 0; overflow-wrap: anywhere; }
 #source-progress { display: block; width: 100%; accent-color: var(--teal); }
 .source-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
 .source-stats div { padding: 9px; border-radius: 6px; background: var(--table-head); }

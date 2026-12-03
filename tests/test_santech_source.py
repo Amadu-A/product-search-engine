@@ -2,16 +2,20 @@
 """Проверяет адаптер Сантехкомплекта, сохранение версий и два экрана."""
 
 import shutil
+from argparse import Namespace
+from datetime import date
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from playwright.sync_api import expect, sync_playwright
 
+from app import catalog_cli
 from app.application.source_import import noop
-from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
+from app.domain.catalog import CatalogError
 from app.infrastructure.sources.santech.downloader import SantechDownloader, price_link
 from app.infrastructure.sources.santech.parser import SantechParser
 from app.infrastructure.supplier_pages import SupplierPages
@@ -115,6 +119,30 @@ def test_rejects_conflicts_and_missing_or_corrupt_workbook(tmp_path):
         parser.parse(path, noop)
 
 
+def test_original_price_list_counts():
+    """Сверяет полный оригинал при его наличии в локальном хранилище."""
+    path = Path("data/sources/santech/catalog_20261126.xlsx")
+    if not path.is_file():
+        pytest.skip("Оригинальный прайс доступен только в локальном хранилище")
+    result = SantechParser(Settings()).parse(path, noop)
+    expected = {
+        "product_rows": 75713,
+        "unique_ens": 75496,
+        "repeat_rows": 217,
+        "directions": 22,
+        "categories": 191,
+        "subcategory_rows": 22185,
+        "subcategory_paths": 16192,
+        "brands": 440,
+        "without_article": 24804,
+        "without_jde": 11,
+        "on_request": 29,
+        "errors": 0,
+    }
+    assert result.price_date == date(2026, 11, 26)
+    assert {name: result.statistics[name] for name in expected} == expected
+
+
 def price_page() -> bytes:
     """Публикует относительную ссылку с новым годом и значимым плюсом."""
     return (
@@ -169,7 +197,9 @@ def test_streams_xlsx_with_size_limit_and_preserves_plus(tmp_path):
     )
     http.interval = 0
     target = tmp_path / "received.xlsx"
-    assert SantechDownloader(http, len(source)).download(PUBLISH, target, lambda _: None) == DIRECT
+    assert (
+        SantechDownloader(http, len(source)).download(PUBLISH, target, lambda _: None).url == DIRECT
+    )
     assert target.read_bytes() == source
     assert b"+" in paths[-1]
     with pytest.raises(SourceFormatError, match="лимит"):
@@ -179,11 +209,11 @@ def test_streams_xlsx_with_size_limit_and_preserves_plus(tmp_path):
 def fake_download(service, monkeypatch, path):
     """Подключает локальный синтетический файл через обычный порт скачивания."""
 
-    def download(_url, target, found):
+    def download(_url, target, found, **_policy):
         """Воспроизводит события обнаружения и получения файла."""
         found(DIRECT)
         shutil.copyfile(path, target)
-        return DIRECT
+        return SourceDownload(DIRECT)
 
     monkeypatch.setattr(service.source_import.adapters["santech"], "download", download)
 
@@ -194,6 +224,98 @@ def process_next(service, report):
     assert service.store.claim_job(job_id) == job_id
     service.process(job_id)
     return service.source_import.report(job_id)
+
+
+def test_info_hyperlink_is_preserved_but_other_formulas_fail(tmp_path):
+    """Принимает буквальную ссылку info и сохраняет строгое правило для других формул."""
+    path = workbook(tmp_path / "info.xlsx")
+    book = load_workbook(path)
+    sheet = book.active
+    sheet["H2"] = "info"
+    value = '=HYPERLINK("https://publisher.example/items/12"; "Подробно")'
+    sheet["H6"] = value
+    sheet["H7"] = value
+    sheet["H10"] = "=HYPERLINK(A1; A2)"
+    book.save(path)
+    parsed = SantechParser(Settings()).parse(path, noop)
+    assert parsed.rows[0]["raw"]["info"] == value
+    assert parsed.rows[0]["values"]["info_url"] == "https://publisher.example/items/12"
+    assert parsed.statistics["errors"] == 1
+
+
+@pytest.mark.parametrize("error_status", [403, 429])
+def test_robots_exception_is_scoped_and_does_not_retry_http_errors(tmp_path, error_status):
+    """Проверяет локальность исключения, запрет приватного перехода и отсутствие обхода HTTP."""
+    requested = []
+    outcome = "http"
+
+    def respond(request):
+        """Моделирует отказ, приватный переход и переход на чужой домен."""
+        host = request.headers["host"]
+        requested.append((host, request.url.path))
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /")
+        if request.url.path == "/latest":
+            return httpx.Response(200, content=price_page(), headers={"content-type": "text/html"})
+        if outcome != "http":
+            location = (
+                "https://127.0.0.1/"
+                if outcome == "private"
+                else "https://other.example/files/new.xlsx"
+            )
+            return httpx.Response(302, headers={"location": location})
+        return httpx.Response(error_status)
+
+    reader = SupplierPages(
+        Settings(), transport=httpx.MockTransport(respond), resolver=lambda _: "93.184.216.34"
+    )
+    reader.interval = 0
+    adapter = SantechDownloader(reader, 10240)
+    options = {"robots_exempt_hosts": frozenset({"publisher.example"})}
+    path = tmp_path / "received.xlsx"
+    with pytest.raises(SourceAccessError, match=f"HTTP {error_status}"):
+        adapter.download(PUBLISH, path, lambda _: None, **options)
+    assert len(requested) == 2
+    outcome = "private"
+    with pytest.raises(SourceAccessError, match="публичным"):
+        adapter.download(PUBLISH, path, lambda _: None, **options)
+    assert not any(host == "127.0.0.1" for host, _ in requested)
+    outcome = "foreign"
+    with pytest.raises(SourceAccessError, match="robots.txt"):
+        adapter.download(PUBLISH, path, lambda _: None, **options)
+    assert requested[-1] == ("other.example", "/robots.txt")
+    assert reader.fetch(PUBLISH)["status"] == "blocked"
+
+
+def test_conditional_download_uses_both_validators_and_rejects_unsolicited_304(tmp_path):
+    """Применяет валидаторы только к прежнему адресу конкретного Excel."""
+    calls = []
+
+    def respond(request):
+        """Возвращает 304 с проверяемыми условиями запроса."""
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nAllow: /")
+        if request.url.path == "/latest":
+            return httpx.Response(200, content=price_page(), headers={"content-type": "text/html"})
+        calls.append(
+            (request.headers.get("if-none-match"), request.headers.get("if-modified-since"))
+        )
+        return httpx.Response(304)
+
+    reader = SupplierPages(
+        Settings(), transport=httpx.MockTransport(respond), resolver=lambda _: "93.184.216.34"
+    )
+    reader.interval = 0
+    adapter = SantechDownloader(reader, 10240)
+    path = tmp_path / "received.xlsx"
+    last = "Thu, 26 Nov 2026 10:00:00 GMT"
+    result = adapter.download(
+        PUBLISH, path, lambda _: None, previous=SourceDownload(DIRECT, '"v1"', last)
+    )
+    assert result.not_modified and path.stat().st_size == 0
+    with pytest.raises(SourceAccessError, match="HTTP 304"):
+        adapter.download(PUBLISH, path, lambda _: None)
+    assert calls == [('"v1"', last), (None, None)]
 
 
 @pytest.mark.integration
@@ -247,6 +369,33 @@ def test_source_versions_repeat_conflict_rotation_and_no_catalog_writes(
     assert failed["run"]["counters"]["result"] == "format_error"
     assert service.versions(source_id)[0]["id"] == snapshot
 
+    def fail_file(*_args):
+        """Имитирует недоступность файлового хранилища после записи строк в транзакции."""
+        raise OSError("Хранилище недоступно")
+
+    workbook(local, price="420")
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "keep_file", fail_file)
+        failed = process_next(catalog, client.post(route).json())
+        assert failed["run"]["counters"]["result"] == "storage_error"
+    assert [version["id"] for version in service.versions(source_id)] == [snapshot]
+    assert len(list((service.root / "santech").glob("*.xlsx"))) == 1
+
+    save = service.repository.save
+    queued = client.post(route).json()
+
+    def cancel_during_transaction(*args):
+        """Между записью строк и публикацией пользователь всё ещё может остановить задание."""
+        version = save(*args)
+        assert service.stop(queued["job"]["id"])["job"]["status"] == "cancel_requested"
+        return version
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service.repository, "save", cancel_during_transaction)
+        assert process_next(catalog, queued)["job"]["status"] == "canceled"
+    assert [version["id"] for version in service.versions(source_id)] == [snapshot]
+    assert len(list((service.root / "santech").glob("*.xlsx"))) == 1
+
     for price in ("440", "430"):
         workbook(local, price=price)
         result = process_next(catalog, client.post(route).json())
@@ -257,10 +406,95 @@ def test_source_versions_repeat_conflict_rotation_and_no_catalog_writes(
     assert versions[-1]["file_name"] is None
     assert len(list((service.root / "santech").glob("*.xlsx"))) == 2
     assert service.snapshot(snapshot, 0, 100)["items"] == first
+    source = service.list_sources()["sources"][0]
+    assert source["last_successful_check"] is not None
+    assert source["last_error"] == "Не удалось сохранить результат прайса"
     assert not client.get("/api/v1/import-jobs").json()
     with catalog.store.transaction() as unit:
         for table, rows in before.items():
             assert unit.all(table) == rows
+
+
+@pytest.mark.integration
+def test_manual_cli_upload_policy_conditionals_and_confirmation(catalog, tmp_path, monkeypatch):
+    """Проверяет общий ручной вход, SHA, условную загрузку и явное подтверждение сокращения."""
+    service = catalog.source_import
+    service.root = tmp_path / "accepted"
+    client = TestClient(create_app(catalog))
+    source = service.list_sources()["sources"][0]
+    source_id = source["id"]
+    route = f"/api/v1/supplier-sources/{source_id}"
+    assert source["respect_robots_txt"] is True
+    config = {
+        key: source[key]
+        for key in ("name", "base_url", "publication_url", "kind", "adapter_key", "enabled")
+    }
+    update = client.put(route, json={**config, "respect_robots_txt": False})
+    assert update.status_code == 200 and update.json()["respect_robots_txt"] is False
+
+    path = workbook(tmp_path / "current.xlsx")
+    monkeypatch.setattr(catalog_cli, "build_catalog", lambda _settings: catalog)
+    options = dict(command="source-accept", source="santech", input=path)
+    with pytest.raises(CatalogError, match="--apply"):
+        catalog_cli.dispatch_catalog(Namespace(**options, apply=False), catalog.settings)
+    assert service.versions(source_id) == []
+
+    def unexpected(*_args, **_kwargs):
+        """Запрещает сеть во время обработки локального файла."""
+        pytest.fail("Ручной файл не должен скачиваться")
+
+    adapter = service.adapters["santech"]
+    monkeypatch.setattr(adapter, "download", unexpected)
+    accepted = process_next(
+        catalog, catalog_cli.dispatch_catalog(Namespace(**options, apply=True), catalog.settings)
+    )
+    assert accepted["run"]["counters"]["result"] == "accepted"
+    previous = service.versions(source_id)[0]
+    assert previous["acquisition"] == "manual" and previous["download_url"] is None
+    identical = client.post(route + "/upload", files={"file": (path.name, path.read_bytes())})
+    result = process_next(catalog, identical.json())
+    assert result["run"]["counters"]["result"] == "unchanged"
+
+    seen = []
+
+    def network(_url, target, found, *, robots_exempt_hosts, previous):
+        """Имитирует известный ETag и следующий условный ответ для принятого снимка."""
+        assert robots_exempt_hosts == frozenset({"www.santech.ru"})
+        found(DIRECT)
+        seen.append(previous)
+        if previous is not None:
+            return SourceDownload(DIRECT, not_modified=True)
+        shutil.copyfile(path, target)
+        return SourceDownload(DIRECT, etag='"verified"')
+
+    monkeypatch.setattr(adapter, "download", network)
+    auto = process_next(catalog, client.post(route + "/jobs?mode=check").json())
+    assert any(event["type"] == "source.robots_exception" for event in auto["events"])
+    cached = process_next(catalog, client.post(route + "/jobs").json())
+    assert cached["run"]["counters"]["http_not_modified"] is True
+    assert seen == [None, SourceDownload(DIRECT, etag='"verified"')]
+    assert service.versions(source_id)[0]["acquisition"] == "manual"
+
+    reduced = workbook(tmp_path / "older.xlsx", date="25.11.2026")
+    book = load_workbook(reduced)
+    book.active.delete_rows(7, 4)
+    book.save(reduced)
+    upload = client.post(route + "/upload", files={"file": (reduced.name, reduced.read_bytes())})
+    held = process_next(catalog, upload.json())
+    assert held["job"]["status"] == "completed_with_issues"
+    decision = held["run"]["counters"]
+    assert decision["result"] == "confirmation_required"
+    assert decision["completeness"]["missing_ens"] == 1
+    assert service.versions(source_id)[0]["id"] == previous["id"]
+    confirm = f"/api/v1/supplier-jobs/{held['job']['id']}/confirm"
+    assert client.post(confirm, json={"sha256": "b" * 64}).status_code == 409
+    approved = client.post(confirm, json={"sha256": decision["sha256"]})
+    report = process_next(catalog, approved.json())
+    assert report["run"]["counters"]["result"] == "accepted"
+    assert [snapshot["price_date"] for snapshot in service.versions(source_id)] == [
+        "2026-11-26",
+        "2026-11-25",
+    ]
 
 
 @pytest.mark.integration
@@ -291,9 +525,12 @@ def test_source_management_and_update_over_browser(browser_workspace, tmp_path, 
         expect(page.locator("#source-list")).to_contain_text("Отключён")
         page.get_by_role("button", name="Редактировать").click()
         page.get_by_label("Источник активен").check()
+        page.get_by_label("Учитывать ограничения robots.txt").uncheck()
         page.get_by_role("button", name="Сохранить").click()
         page.get_by_role("link", name="Перейти к обновлению").click()
-        page.get_by_role("button", name="Скачать и разобрать").click()
+        with page.expect_file_chooser() as chooser:
+            page.get_by_role("button", name="Загрузить прайс вручную").click()
+        chooser.value.set_files(str(tmp_path / "catalog.xlsx"))
         expect(page.locator("#source-progress-label")).to_have_text("В очереди")
         page.reload()
         expect(page.locator("#source-progress-label")).to_have_text("В очереди")
@@ -301,7 +538,10 @@ def test_source_management_and_update_over_browser(browser_workspace, tmp_path, 
         assert job
         catalog.process(job)
         expect(page.locator("#source-progress-label")).to_have_text("Прайс разобран")
-        expect(page.locator("#source-stats")).to_contain_text("Уникальных ЕНС")
+        assert "Уникальных ЕНС" in page.locator("#source-stats").inner_text()
+        assert "Ручная загрузка" in page.locator("#source-result-meta").inner_text()
+        assert "Прайс разобран" in page.locator("#source-result-meta").inner_text()
+        assert "Операция поставщика завершена" in page.locator("#source-events").inner_text()
         report = page.get_by_role("link", name="Отчёт JSON")
         expect(report).to_have_attribute("href", "/api/v1/supplier-jobs/" + job)
         output = Path(".tmp/browser")
@@ -309,6 +549,7 @@ def test_source_management_and_update_over_browser(browser_workspace, tmp_path, 
         page.screenshot(path=output / "stage051-update.png", full_page=True)
         page.get_by_role("link", name="Доверенные сайты").click()
         expect(page.locator("#source-list")).to_contain_text("Прайс стенда")
+        expect(page.locator("#source-fields")).to_contain_text("Индивидуальное исключение")
         page.screenshot(path=output / "stage051-trusted.png", full_page=True)
         assert not errors
         browser.close()

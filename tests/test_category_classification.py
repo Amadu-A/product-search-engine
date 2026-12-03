@@ -676,11 +676,11 @@ def test_model_revision_ignores_response_timestamp(embedding):
         client.client = transport
         client.ensure_revision(embedding)
         first = getattr(client, attribute)
-        client.probe_times.clear()
+        client.probe_times[attribute] = float("-inf")
         sample["created"] = 200
         client.ensure_revision(embedding)
         assert getattr(client, attribute) == first
-        client.probe_times.clear()
+        client.probe_times[attribute] = float("-inf")
         sample["root"] = "/model-snapshot/two"
         client.ensure_revision(embedding)
         assert getattr(client, attribute) != first
