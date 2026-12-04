@@ -33,6 +33,8 @@ def dispatch_catalog(args, settings) -> dict:
         return parse_local(args.input, adapter)
     if args.command == "source-accept" and not args.apply:
         raise CatalogError("Для записи укажите --apply. Для проверки используйте source-parse.")
+    if args.command == "source-run" and not args.apply:
+        raise CatalogError("Для постановки задания в очередь укажите --apply.")
     if args.command == "import-file" and not args.apply:
         from app.infrastructure.catalog_formats import CatalogFileParser
 
@@ -55,6 +57,12 @@ def dispatch_catalog(args, settings) -> dict:
     service = build_catalog(settings)
     if args.command == "source-accept":
         return service.source_import.submit_local(args.source, args.input)
+    if args.command == "source-run":
+        return service.source_import.submit(service.source_import.source_id(args.source), args.mode)
+    if args.command == "source-report":
+        return service.source_import.report(args.job_id)
+    if args.command == "diagnostic-retention":
+        return service.diagnostic_retention(args.days)
     if args.command == "ksr-import":
         return service.ksr.import_file(args.input, args.apply)
     if args.command == "ksr-index":
@@ -118,7 +126,9 @@ def dispatch_catalog(args, settings) -> dict:
         )
         return service.start(preview["job"]["id"], "cli-start:" + preview["job"]["id"])
     if args.command == "import-report":
-        result = service.report(args.job_id)
+        result = service.report(
+            args.job_id, offset=args.offset, limit=0 if args.summary else args.limit
+        )
         if args.summary:
             result.pop("items")
         return result

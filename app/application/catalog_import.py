@@ -220,7 +220,7 @@ class CatalogImport:
         )
 
     def start(self, job_id, key: str, actor="operator_unverified") -> dict:
-        """Создаёт Raw/Normalized/items транзакционно; повтор start не создаёт дубликатов."""
+        """Ставит массовую подготовку в очередь, сохраняя идемпотентность start."""
         request = {"operation": "start", "job_id": str(job_id)}
         with self.store.transaction() as unit:
             cached = unit.command(actor, key, request)
@@ -230,99 +230,16 @@ class CatalogImport:
             if job["status"] != "preview_ready":
                 return json_value(job)
             files = unit.all("ingest_job_files", job_id=job["id"])
-            total = 0
-            for file in files:
-                parsed = self.read_file(file)
-                if parsed.requires_mapping:
-                    raise CatalogError("Подтвердите сопоставление полей/выбор листов")
-                unit.command(
-                    "source_lock", fingerprint(parsed.source_name), {"source": parsed.source_name}
-                )
-                sources = unit.all("sources", name=parsed.source_name)
-                source = (
-                    sources[0]
-                    if sources
-                    else unit.add(
-                        "sources",
-                        name=parsed.source_name,
-                        kind="archive" if parsed.profile == "aitim_archive_v1" else "price_file",
-                    )
-                )
-                run = unit.add(
-                    "source_runs",
-                    source_id=source["id"],
-                    input_sha256=file["content_sha256"],
-                    status="pending",
-                )
-                unit.connection_insert_run(job["id"], file["id"], run["id"])
-                items = []
-                version = NORMALIZER_VERSION + ":" + fingerprint(parsed.mapping)[:12]
-                for row in parsed.rows:
-                    normalized = normalize_row(row)
-                    fields = normalized["fields"]
-                    payload_hash = fingerprint(row.raw)
-                    raw = unit.unique(
-                        "raw_records",
-                        {
-                            "source_id": source["id"],
-                            "source_key": str(fields["source_key"] or payload_hash),
-                            "payload_sha256": payload_hash,
-                        },
-                        first_run_id=run["id"],
-                        payload=row.raw,
-                        origin_url=fields["product_url"],
-                        collected_at=datetime.now(UTC),
-                        source_reported_date=date.fromisoformat(fields["price_date"])
-                        if fields["price_date"]
-                        else None,
-                    )
-                    norm = unit.unique(
-                        "normalized_records",
-                        {"raw_record_id": raw["id"], "normalizer_version": version},
-                        normalized_name=fields["name"],
-                        brand_candidate=fields["brand"],
-                        mpn_candidate=fields["mpn"],
-                        mpn_candidate_origin="unknown" if fields["mpn"] else None,
-                        unit_candidate=fields["unit"],
-                        attributes={
-                            "fields": fields,
-                            "raw_name": row.fields.get("name"),
-                            "locator": {
-                                "file_id": str(file["id"]),
-                                "row_number": row.row_number,
-                                "sheet_name": row.sheet_name,
-                            },
-                        },
-                        issues=normalized["issues"],
-                        status=normalized["status"],
-                    )
-                    item = dict(
-                        id=uuid4(),
-                        job_id=job["id"],
-                        file_id=file["id"],
-                        item_position=row.position,
-                        row_number=row.row_number,
-                        sheet_name=row.sheet_name,
-                        raw_record_id=raw["id"],
-                        normalized_record_id=norm["id"],
-                        status="invalid_record" if norm["status"] == "invalid" else "pending",
-                        issue_codes=[i["code"] for i in norm["issues"]],
-                    )
-                    self.observation(unit, source, raw, norm, row)
-                    items.append(item)
-                    if len(items) == 250 or item["status"] == "invalid_record":
-                        unit.add_items(items)
-                        items.clear()
-                    if item["status"] == "invalid_record":
-                        unit.event(
-                            job["id"],
-                            "item.invalid_record",
-                            "Строка сохранена с ошибками",
-                            item_id=item["id"],
-                            level="warning",
-                        )
-                unit.add_items(items)
-                total += len(parsed.rows)
+            if any(file["preview"]["requires_mapping"] for file in files):
+                raise CatalogError("Подтвердите сопоставление полей/выбор листов")
+            total = sum(file["preview"]["rows_count"] for file in files)
+            if total >= 1000:
+                unit.update("ingest_jobs", job["id"], preparation_pending=True)
+            else:
+                for file in files:
+                    parsed = self.read_file(file)
+                    source, run = self.prepare_source(unit, job, file, parsed)
+                    self.prepare_rows(unit, job, file, source, run, parsed.mapping, parsed.rows)
             unit.update("ingest_jobs", job["id"], status="queued")
             unit.event(
                 job["id"], "job.queued", "Импорт поставлен в очередь", data={"total_count": total}
@@ -331,6 +248,129 @@ class CatalogImport:
             unit.save_command(actor, key, request, response)
         self.notify_worker(job_id)
         return response
+
+    def prepare_source(self, unit, job, file, parsed) -> tuple[dict, dict]:
+        """Возвращает сохранённый запуск источника для каждого файла после восстановления."""
+        previous = unit.file_source_run(job["id"], file["id"])
+        if previous:
+            return unit.get("sources", previous["source_id"]), previous
+        unit.command("source_lock", fingerprint(parsed.source_name), {"source": parsed.source_name})
+        sources = unit.all("sources", name=parsed.source_name)
+        source = (
+            sources[0]
+            if sources
+            else unit.add(
+                "sources",
+                name=parsed.source_name,
+                kind="archive" if parsed.profile == "aitim_archive_v1" else "price_file",
+            )
+        )
+        run = unit.add(
+            "source_runs",
+            source_id=source["id"],
+            input_sha256=file["content_sha256"],
+            status="pending",
+        )
+        unit.connection_insert_run(job["id"], file["id"], run["id"])
+        return source, run
+
+    def prepare_rows(self, unit, job, file, source, run, mapping, rows) -> None:
+        """Сохраняет порцию тем же путём для обычного и отложенного импорта."""
+        version = NORMALIZER_VERSION + ":" + fingerprint(mapping)[:12]
+        items = []
+
+        for row in rows:
+            normalized = normalize_row(row)
+            fields = normalized["fields"]
+            payload_hash = fingerprint(row.raw)
+            raw = unit.unique(
+                "raw_records",
+                {
+                    "source_id": source["id"],
+                    "source_key": str(fields["source_key"] or payload_hash),
+                    "payload_sha256": payload_hash,
+                },
+                first_run_id=run["id"],
+                payload=row.raw,
+                origin_url=fields["product_url"],
+                collected_at=datetime.now(UTC),
+                source_reported_date=date.fromisoformat(fields["price_date"])
+                if fields["price_date"]
+                else None,
+            )
+            norm = unit.unique(
+                "normalized_records",
+                {"raw_record_id": raw["id"], "normalizer_version": version},
+                normalized_name=fields["name"],
+                brand_candidate=fields["brand"],
+                mpn_candidate=fields["mpn"],
+                mpn_candidate_origin="unknown" if fields["mpn"] else None,
+                unit_candidate=fields["unit"],
+                attributes={
+                    "fields": fields,
+                    "raw_name": row.fields.get("name"),
+                    "locator": {
+                        "file_id": str(file["id"]),
+                        "row_number": row.row_number,
+                        "sheet_name": row.sheet_name,
+                    },
+                },
+                issues=normalized["issues"],
+                status=normalized["status"],
+            )
+            item = dict(
+                id=uuid4(),
+                job_id=job["id"],
+                file_id=file["id"],
+                item_position=row.position,
+                row_number=row.row_number,
+                sheet_name=row.sheet_name,
+                raw_record_id=raw["id"],
+                normalized_record_id=norm["id"],
+                status="invalid_record" if norm["status"] == "invalid" else "pending",
+                issue_codes=[i["code"] for i in norm["issues"]],
+            )
+            self.observation(unit, source, raw, norm, row)
+            items.append(item)
+            if len(items) == 250 or item["status"] == "invalid_record":
+                unit.add_items(items)
+                items.clear()
+            if item["status"] == "invalid_record":
+                unit.event(
+                    job["id"],
+                    "item.invalid_record",
+                    "Строка сохранена с ошибками",
+                    item_id=item["id"],
+                    level="warning",
+                )
+        unit.add_items(items)
+
+    def prepare_pending(self, job_id) -> None:
+        """Читает файлы вне длительной транзакции и сохраняет прогресс по порциям строк."""
+        with self.store.record_lock(f"import-prepare:{job_id}"):
+            with self.store.transaction() as unit:
+                job = unit.get("ingest_jobs", job_id)
+                if not job["preparation_pending"] or job["cancel_requested"]:
+                    return
+                files = unit.all("ingest_job_files", job_id=job["id"])
+            for file in files:
+                if file["prepared_rows"] == file["preview"]["rows_count"]:
+                    continue
+                parsed = self.read_file(file)
+                for offset in range(file["prepared_rows"], len(parsed.rows), 250):
+                    with self.store.transaction() as unit:
+                        job = unit.get("ingest_jobs", job_id, lock=True)
+                        if job["cancel_requested"]:
+                            return
+                        source, run = self.prepare_source(unit, job, file, parsed)
+                        batch = parsed.rows[offset : offset + 250]
+                        self.prepare_rows(unit, job, file, source, run, parsed.mapping, batch)
+                        unit.update(
+                            "ingest_job_files", file["id"], prepared_rows=offset + len(batch)
+                        )
+            with self.store.transaction() as unit:
+                unit.update("ingest_jobs", job_id, preparation_pending=False)
+                unit.event(job["id"], "job.prepared", "Исходные позиции подготовлены к обработке")
 
     def notify_worker(self, job_id) -> None:
         """Задание уже сохранено. При сбое доставки worker повторит публикацию."""
@@ -463,6 +503,16 @@ class CatalogImport:
         if job["operation"] == "source":
             self.source_import.process(job["id"])
             return
+        if job["preparation_pending"]:
+            try:
+                self.prepare_pending(job_id)
+            except (CatalogError, OSError) as error:
+                with self.store.transaction() as unit:
+                    unit.update(
+                        "ingest_jobs", job_id, status="failed", finished_at=datetime.now(UTC)
+                    )
+                    unit.event(job["id"], "job.preparation_failed", str(error), level="error")
+                return
         with self.store.transaction() as unit:
             self.source_status(unit, job_id, "running")
         self.process_pending(job["id"])
@@ -1938,7 +1988,9 @@ class CatalogImport:
                 unit.update(
                     "ingest_jobs",
                     job_id,
-                    status="queued" if job["total_count"] else "preview_ready",
+                    status="queued"
+                    if job["total_count"] or job["preparation_pending"]
+                    else "preview_ready",
                     cancel_requested=False,
                     finished_at=None,
                 )
@@ -2012,14 +2064,68 @@ class CatalogImport:
                         break
             return json_value(detail)
 
-    def report(self, job_id) -> dict:
-        """Отчёт отражает фактические counters, issues и provenance без секретов."""
-        with self.store.transaction() as unit:
+    def report(self, job_id, *, offset=0, limit=None) -> dict:
+        """Читает агрегаты и запрошенную страницу; нулевой лимит оставляет только метаданные."""
+        with self.store.readonly() as unit:
             job = self.job_summary(unit, job_id)
-            rows = unit.items_page(
-                job_id, None, "", 0, self.settings.upload_max_rows, include_archived=True
-            )["items"]
             files = unit.all("ingest_job_files", job_id=job["id"])
+            statuses, issue_counts = unit.report_counts(job_id)
+            database_counts = unit.catalog_counts()
+            duplicate_key_groups = unit.duplicate_key_groups()
+        _, tree = self.store.index_snapshot()
+        categories = {str(c["id"]): c for c in tree}
+        items = self.report_page(job_id, offset=offset, limit=limit) if limit != 0 else []
+        return json_value(
+            {
+                "job": job,
+                "mode": self.inference.mode,
+                "files": [
+                    {
+                        "name": f["original_filename"],
+                        "sha256": f["content_sha256"],
+                        "profile": f["profile"],
+                    }
+                    for f in files
+                ],
+                "items": items,
+                "statuses": statuses,
+                "issue_counts": issue_counts,
+                "database_counts": database_counts,
+                "duplicate_key_groups": duplicate_key_groups,
+                "taxonomy": {
+                    "records": len(categories),
+                    "roots": sum(c["parent_id"] is None for c in categories.values()),
+                    "max_depth": max((len(c["path_ids"]) for c in categories.values()), default=0),
+                    "levels": dict(
+                        sorted(Counter(len(c["path_ids"]) for c in categories.values()).items())
+                    ),
+                    "active_projection": sum(
+                        c["is_active"] and c["ancestors_active"] for c in categories.values()
+                    ),
+                },
+                "index": self.index.status(),
+                "price_policy": "Исторические наблюдения; current price не формируется",
+            }
+        )
+
+    def report_page(self, job_id, *, offset=0, limit=None, after=None) -> list[dict]:
+        """Читает доказательства только позиций страницы без пересчёта сводки."""
+        if limit is None:
+            limit = self.settings.upload_max_rows
+        with self.store.readonly() as unit:
+            rows = unit.items_page(
+                job_id,
+                None,
+                "",
+                offset,
+                limit,
+                include_archived=True,
+                after=after,
+                with_total=False,
+            )["items"]
+            if not rows:
+                return []
+            files = unit.all("ingest_job_files", job_id=UUID(str(job_id)))
             norm_ids = list({r["normalized_record_id"] for r in rows if r["normalized_record_id"]})
             normalized = {n["id"]: n for n in unit.related("normalized_records", "id", norm_ids)}
             decisions = unit.related(
@@ -2044,10 +2150,9 @@ class CatalogImport:
             tasks = unit.related(
                 "review_tasks", "normalized_record_id", norm_ids, "normalized_record_id", "id"
             )
-            supplier = unit.supplier_diagnostics(job_id)
-            database_counts = unit.catalog_counts()
-            duplicate_key_groups = unit.duplicate_key_groups()
-        categories = {str(c["id"]): c for c in self.store.categories()}
+            supplier = unit.supplier_diagnostics(job_id, item_ids=[row["id"] for row in rows])
+        _, tree = self.store.index_snapshot()
+        categories = {str(c["id"]): c for c in tree}
         files_by_id = {f["id"]: f for f in files}
         latest = {}
         for decision in decisions:
@@ -2082,43 +2187,27 @@ class CatalogImport:
                 classification_reason=last["evidence"].get("reason") if last else None,
                 review_task_ids=task_ids[key],
             )
-        return json_value(
-            {
-                "job": job,
-                "mode": self.inference.mode,
-                "files": [
-                    {
-                        "name": f["original_filename"],
-                        "sha256": f["content_sha256"],
-                        "profile": f["profile"],
-                    }
-                    for f in files
-                ],
-                "items": rows,
-                "statuses": dict(Counter(row["status"] for row in rows)),
-                "issue_counts": dict(Counter(code for row in rows for code in row["issue_codes"])),
-                "database_counts": database_counts,
-                "duplicate_key_groups": duplicate_key_groups,
-                "taxonomy": {
-                    "records": len(categories),
-                    "roots": sum(c["parent_id"] is None for c in categories.values()),
-                    "max_depth": max((len(c["path_ids"]) for c in categories.values()), default=0),
-                    "levels": dict(
-                        sorted(Counter(len(c["path_ids"]) for c in categories.values()).items())
-                    ),
-                    "active_projection": sum(
-                        c["is_active"] and c["ancestors_active"] for c in categories.values()
-                    ),
-                },
-                "index": self.index.status(),
-                "price_policy": "Исторические наблюдения; current price не формируется",
-            }
-        )
+        return json_value(rows)
+
+    def iter_report_items(self, job_id):
+        """Читает экспорт последовательно по индексированным позициям файлов."""
+        after = None
+        while page := self.report_page(job_id, limit=500, after=after):
+            yield from page
+            after = UUID(page[-1]["file_id"]), page[-1]["item_position"]
 
     def request_reindex(self) -> None:
         """Ставит переиндексацию в существующий транзакционный outbox."""
         with self.store.transaction() as unit:
             unit.request_reindex()
+
+    def diagnostic_retention(self, days: int) -> dict:
+        """Готовит отчёт по сроку хранения завершённых технических сообщений."""
+        if not 90 <= days <= 3650:
+            raise CatalogError("Укажите срок хранения от 90 до 3650 дней")
+        cutoff = datetime.now(UTC) - timedelta(days=days)
+        with self.store.readonly() as unit:
+            return json_value(unit.diagnostic_retention(cutoff))
 
     def cleanup_uploads(self) -> int:
         """Удаляет только просроченные UUID-файлы завершённых jobs; SQL raw/audit сохраняются."""

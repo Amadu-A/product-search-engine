@@ -18,6 +18,17 @@ class SourceInput(BaseModel):
     adapter_key: str = Field(min_length=1, max_length=64)
     enabled: bool = True
     respect_robots_txt: bool = True
+    schedule_enabled: bool = False
+    schedule_period: Literal["daily", "weekly"] = "weekly"
+    schedule_weekday: int = Field(default=3, ge=0, le=6)
+    schedule_minute_utc: int = Field(default=300, ge=0, le=1439)
+
+
+class GroupApproval(BaseModel):
+    """Подтверждает категорию существующей группы или обоснованное предложение."""
+
+    category_id: UUID | None = None
+    create: bool = False
 
 
 class SourceConfirmation(BaseModel):
@@ -51,7 +62,9 @@ def source_routes(service) -> APIRouter:
         return service.draft_check(values.model_dump())
 
     @router.post("/supplier-sources/{source_id}/jobs", status_code=202)
-    def start(source_id: UUID, mode: Literal["check", "import"] = "import"):
+    def start(
+        source_id: UUID, mode: Literal["check", "import", "analyze", "publish", "update"] = "import"
+    ):
         """Отправляет проверку или получение прайса существующему worker."""
         return service.submit(source_id, mode)
 
@@ -74,6 +87,34 @@ def source_routes(service) -> APIRouter:
     def stop(job_id: UUID):
         """Запрашивает остановку операции поставщика."""
         return service.stop(job_id)
+
+    @router.post("/supplier-jobs/{job_id}/resume", status_code=202)
+    def resume(job_id: UUID):
+        """Продолжает остановленную операцию с её последней контрольной точки."""
+        return service.resume(job_id)
+
+    @router.get("/supplier-sources/{source_id}/groups")
+    def groups(
+        source_id: UUID,
+        after: Annotated[str, Query(max_length=64)] = "",
+        limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    ):
+        """Показывает план соответствий, требующих проверки пользователя."""
+        return service.groups(source_id, after, limit)
+
+    @router.post("/supplier-sources/{source_id}/groups/{mapping_id}/approve")
+    def approve_group(source_id: UUID, mapping_id: UUID, value: GroupApproval):
+        """Сохраняет подтверждённое соответствие после проверки дерева."""
+        return service.group_approval(source_id, mapping_id, value.category_id, value.create)
+
+    @router.get("/supplier-snapshots/{snapshot_id}/issues")
+    def issues(
+        snapshot_id: UUID,
+        after: Annotated[str, Query(max_length=200)] = "",
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+    ):
+        """Показывает причины, по которым отдельные ЕНС не опубликованы полностью."""
+        return service.issues(snapshot_id, after, limit)
 
     @router.post("/supplier-jobs/{job_id}/confirm", status_code=202)
     def confirm(job_id: UUID, value: SourceConfirmation):

@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     supplier_timeout_seconds: float = Field(default=10, ge=1, le=20)
     supplier_max_bytes: int = Field(default=2000000, ge=1024, le=4194304)
     supplier_cache_seconds: int = Field(default=86400, ge=900, le=604800)
+    source_group_vlm_limit: int = Field(default=24, ge=0, le=100)
     taxonomy_max_nodes: int = Field(default=20000, ge=1, le=100000)
     taxonomy_max_depth: int = Field(default=32, ge=1, le=128)
     taxonomy_auto_branch_enabled: bool = True

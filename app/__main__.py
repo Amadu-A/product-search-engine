@@ -85,6 +85,10 @@ def parser() -> argparse.ArgumentParser:
     report = commands.add_parser("import-report")
     report.add_argument("--job-id", required=True)
     report.add_argument("--summary", action="store_true")
+    report.add_argument("--offset", type=int, default=0)
+    report.add_argument(
+        "--limit", type=int, choices=range(1, 1001), default=1000, metavar="1..1000"
+    )
     reclassify = commands.add_parser("reclassify", help="Повторная классификация записей задания")
     reclassify.add_argument("--job-id", required=True)
     reclassify.add_argument(
@@ -102,6 +106,16 @@ def parser() -> argparse.ArgumentParser:
     source_accept.add_argument("--source", required=True)
     source_accept.add_argument("--input", type=Path, required=True)
     source_accept.add_argument("--apply", action="store_true")
+    source_run = commands.add_parser(
+        "source-run", help="Планирование и публикация прайса поставщика"
+    )
+    source_run.add_argument("--source", required=True)
+    source_run.add_argument("--mode", choices=["analyze", "publish", "update"], required=True)
+    source_run.add_argument("--apply", action="store_true")
+    source_report = commands.add_parser("source-report", help="Отчёт операции поставщика")
+    source_report.add_argument("--job-id", required=True)
+    retention = commands.add_parser("diagnostic-retention", help="Проверка срока хранения ленты")
+    retention.add_argument("--days", type=int, default=90)
     ksr_index = commands.add_parser("ksr-index", help="Индексация и публикация версии КСР")
     ksr_index.add_argument("--sha256", required=True)
     ksr_backfill = commands.add_parser(
@@ -176,6 +190,9 @@ def dispatch(args: argparse.Namespace, settings: Settings) -> dict:
         "ksr-import",
         "source-parse",
         "source-accept",
+        "source-run",
+        "source-report",
+        "diagnostic-retention",
         "ksr-index",
         "ksr-backfill",
         "merge-products",

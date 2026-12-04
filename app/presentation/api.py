@@ -616,13 +616,29 @@ def create_app(service=None) -> FastAPI:
         return {"status": "sync_pending"}
 
     @app.get("/api/v1/import-jobs/{job_id}/report")
-    def report(job_id: UUID, format: Literal["json", "csv"] = "json"):
-        """Экспортирует trace и issues; CSV защищён от формул при открытии в Excel."""
-        result = service.report(job_id)
+    def report(
+        job_id: UUID,
+        format: Literal["json", "csv"] = "json",
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
+    ):
+        """Отдаёт страницу либо поток отчёта; CSV защищён от формул в Excel."""
+        if format == "json" and limit is not None:
+            return service.report(job_id, offset=offset, limit=limit)
+        header = service.report(job_id, limit=0)
         if format == "json":
-            return result
-        output = io.StringIO(newline="")
-        writer = csv.writer(output, delimiter=";")
+
+            def json_stream():
+                """Сохраняет действующий формат JSON при чтении строк порциями."""
+                header.pop("items")
+                yield json.dumps(header, ensure_ascii=False)[:-1] + ',"items":['
+                separator = ""
+                for row in service.iter_report_items(job_id):
+                    yield separator + json.dumps(row, ensure_ascii=False)
+                    separator = ","
+                yield "]}"
+
+            return StreamingResponse(json_stream(), media_type="application/json")
         columns = (
             "source_file",
             "sheet",
@@ -636,19 +652,33 @@ def create_app(service=None) -> FastAPI:
             "decision_method",
             "review_task_ids",
         )
-        writer.writerow(columns)
-        for row in result["items"]:
-            values = [
-                json.dumps(row.get(k), ensure_ascii=False)
-                if isinstance(row.get(k), list)
-                else str(row.get(k) or "")
-                for k in columns
-            ]
-            writer.writerow(
-                ["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) else v for v in values]
-            )
-        return Response(
-            "\ufeff" + output.getvalue(),
+
+        def csv_stream():
+            """Формирует ограниченные блоки CSV с защитой исходного текста."""
+            output = io.StringIO(newline="")
+            writer = csv.writer(output, delimiter=";")
+            writer.writerow(columns)
+            yield "\ufeff" + output.getvalue()
+            output.seek(0)
+            output.truncate()
+            for index, row in enumerate(service.iter_report_items(job_id), 1):
+                values = [
+                    json.dumps(row.get(k), ensure_ascii=False)
+                    if isinstance(row.get(k), list)
+                    else str(row.get(k) or "")
+                    for k in columns
+                ]
+                writer.writerow(
+                    ["'" + v if v.lstrip().startswith(("=", "+", "-", "@")) else v for v in values]
+                )
+                if index % 100 == 0:
+                    yield output.getvalue()
+                    output.seek(0)
+                    output.truncate()
+            yield output.getvalue()
+
+        return StreamingResponse(
+            csv_stream(),
             media_type="text/csv",
             headers={"Content-Disposition": 'attachment; filename="import-report.csv"'},
         )
@@ -656,7 +686,7 @@ def create_app(service=None) -> FastAPI:
     @app.get("/api/v1/import-jobs/{job_id}/report.json")
     def report_json(job_id: UUID):
         """Сохраняет файловый URL отчёта из обязательного addon-контракта."""
-        return service.report(job_id)
+        return report(job_id)
 
     @app.get("/api/v1/import-jobs/{job_id}/report.csv")
     def report_csv(job_id: UUID):

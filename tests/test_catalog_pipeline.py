@@ -2,6 +2,7 @@
 """Integration/regression: настоящая PostgreSQL и Qdrant, mock inference выделен явно."""
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -118,6 +119,49 @@ def test_worker_claims_while_index_rebuild_is_waiting(catalog, tmp_path, monkeyp
     with pytest.raises(StopIteration):
         catalog_worker.run(catalog.settings)
     assert catalog.job(job)["processed_count"] == 1
+
+
+def test_massive_prepare_continues_after_interrupted_batch(catalog, tmp_path, monkeypatch):
+    """HTTP ставит большое задание в очередь, потеря worker не дублирует подготовленные строки."""
+    path = input_file(
+        tmp_path, [{"name": f"Строка {i}", "source_key": str(i)} for i in range(1000)]
+    )
+    job = catalog.upload([(path.name, path)])["job"]["id"]
+    response = catalog.start(job, "massive-prepare")
+    assert response["total_count"] == 1000
+    assert catalog.job(job)["preparation_pending"]
+    assert catalog.store.claim_job(job)
+    original = catalog.prepare_rows
+    calls = 0
+
+    def interrupted(*args):
+        """Моделирует потерю процесса перед записью второй порции."""
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("Моделирование сбоя worker")
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog, "prepare_rows", interrupted)
+        with pytest.raises(RuntimeError, match="worker"):
+            catalog.prepare_pending(job)
+    with catalog.store.transaction() as unit:
+        file = unit.all("ingest_job_files", job_id=UUID(job))[0]
+        assert file["prepared_rows"] == 250
+        jobs = unit.table("ingest_jobs")
+        unit.connection.execute(
+            jobs.update()
+            .where(jobs.c.id == UUID(job))
+            .values(updated_at=datetime.now(UTC) - timedelta(seconds=90))
+        )
+    assert catalog.store.recover(60) == 1
+    assert catalog.store.claim_job(job)
+    catalog.prepare_pending(job)
+    with catalog.store.readonly() as unit:
+        assert len(unit.all("source_runs")) == 1
+        assert unit.items_page(job, None, "", 0, 1)["total"] == 1000
+    assert not catalog.job(job)["preparation_pending"]
 
 
 def test_migration_preserves_categories_and_raw_immutable(catalog):

@@ -260,9 +260,27 @@ class CategoryIndex:
         if pending and pending not in published and pending.startswith(prefix):
             if COLLECTION.fullmatch(pending) and pending not in self.aliases().values():
                 return pending
-        if pending:
-            self.discard_collection(pending, published)
         return prefix + uuid4().hex[:12]
+
+    def retry_retirement(self, state: dict) -> None:
+        """Повторяет только ранее зафиксированные удаления, защищая все действующие ссылки."""
+        retired = state.get("retired_collections") or []
+        if not retired:
+            return
+        protected = {
+            state.get(key)
+            for key in ("collection_name", "previous_collection_name", "building_collection_name")
+        }
+        protected.update(self.aliases().values())
+        remaining = list(retired)
+        for name in [name for name in retired if name not in protected][:25]:
+            try:
+                if self.discard_collection(name, protected):
+                    remaining.remove(name)
+            except DependencyUnavailable:
+                LOG.warning("Удаление устаревшего поколения индекса отложено")
+        if remaining != retired:
+            self.save_state(retired_collections=remaining)
 
     def cleanup(self, *, apply: bool, expected_sha256: str | None, keep: list[str], limit: int):
         """Показывает ограниченный план и применяет его только по подтверждённому SHA-256."""
@@ -350,13 +368,17 @@ class CategoryIndex:
         pending = state.get("building_collection_name")
         resume = pending and pending != candidate and pending.startswith(prefix)
         if self.compatible_vectors(info, signature[1]) and not resume:
-            if pending:
-                self.discard_collection(
-                    pending, {current, candidate, state.get("previous_collection_name")}
-                )
             return candidate
         target = self.staged_target(state, prefix, current)
-        self.save_state(status="syncing", last_error=None, building_collection_name=target)
+        retired = set(state.get("retired_collections") or [])
+        if pending and pending != target and COLLECTION.fullmatch(pending):
+            retired.add(pending)
+        self.save_state(
+            status="syncing",
+            last_error=None,
+            building_collection_name=target,
+            retired_collections=sorted(retired),
+        )
         info = self.collection_info(target, prefix)
         if info and not self.compatible_vectors(info, signature[1]):
             if not self.discard_collection(target, {current, state.get("collection_name")}):
@@ -496,10 +518,19 @@ class CategoryIndex:
             (name for name in (current, state.get("collection_name")) if name and name != target),
             None,
         )
+        retired = set(state.get("retired_collections") or [])
+        pending = state.get("building_collection_name")
+        if pending and COLLECTION.fullmatch(pending):
+            retired.add(pending)
+        if replaced and previous and COLLECTION.fullmatch(previous):
+            retired.add(previous)
+        next_previous = replaced or previous
+        retired.difference_update({target, next_previous})
         self.finish_snapshot(
             revision,
             collection_name=target,
-            previous_collection_name=replaced or previous,
+            previous_collection_name=next_previous,
+            retired_collections=sorted(retired),
             embedding_model_revision=signature[0],
             embedding_dimensions=signature[1],
             document_version=self.contract["category_document"]["template_version"],
@@ -507,11 +538,8 @@ class CategoryIndex:
                 {key: value[1]["document_sha256"] for key, value in projections.items()}
             ),
         )
-        if replaced and previous:
-            try:
-                self.discard_collection(previous, {target, replaced})
-            except DependencyUnavailable:
-                LOG.warning("Удаление устаревшего поколения индекса отложено")
+        state = self.status()
+        self.retry_retirement(state)
         return {
             **self.status(),
             "points": len(projections),

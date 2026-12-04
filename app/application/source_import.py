@@ -23,6 +23,7 @@ from app.domain.catalog import (
     json_value,
     normalize_text,
 )
+from app.domain.source_publication import next_source_run
 from app.observability import timed
 
 
@@ -40,7 +41,14 @@ class SourceImport:
     """Координирует конфигурацию, получение файла и транзакцию снимка."""
 
     def __init__(
-        self, store, repository, adapters, queue, settings, root: Path = Path("data/sources")
+        self,
+        store,
+        repository,
+        adapters,
+        queue,
+        settings,
+        root: Path = Path("data/sources"),
+        publication=None,
     ):
         """Получает существующее хранилище, очередь и реестр адаптеров."""
         self.store, self.repository, self.adapters, self.queue = store, repository, adapters, queue
@@ -48,6 +56,7 @@ class SourceImport:
         self.staging = settings.upload_dir / "supplier-prices"
         self.max_bytes = settings.upload_max_bytes
         self.ttl = settings.upload_ttl_seconds
+        self.publication = publication
 
     def configuration(self, values: dict) -> dict:
         """Проверяет адреса, тип и доступный адаптер до записи в SQL."""
@@ -86,8 +95,12 @@ class SourceImport:
                     last_job=job,
                     last_run=run,
                     last_snapshot=versions[0] if versions else None,
+                    published_price_date=self.repository.published_date(
+                        unit, source["published_snapshot_id"]
+                    ),
                     last_successful_check=self.repository.latest_successful_check(unit, source_id),
                     last_error=self.repository.latest_error(unit, source_id),
+                    interrupted_job=self.repository.interrupted(unit, source_id),
                 )
         adapters = [
             {"key": key, "name": adapter.name, "kind": adapter.kind}
@@ -103,6 +116,18 @@ class SourceImport:
                 source = self.read_source(unit, source_id, lock=True)
                 if self.repository.latest_job(unit, source["id"], active=True):
                     raise ConflictError("Дождитесь окончания операции источника")
+                scheduling = {**source, **config}
+                if any(
+                    config.get(key, source[key]) != source[key]
+                    for key in (
+                        "enabled",
+                        "schedule_enabled",
+                        "schedule_weekday",
+                        "schedule_minute_utc",
+                        "schedule_period",
+                    )
+                ):
+                    config["schedule_next_at"] = next_source_run(scheduling, datetime.now(UTC))
                 unit.update("sources", source["id"], **config)
             else:
                 source_id = uuid4()
@@ -150,6 +175,14 @@ class SourceImport:
             source = self.read_source(unit, source_id, lock=True)
             if not source["enabled"] or source["access_policy"] == "blocked":
                 raise ConflictError("Источник отключён")
+            if mode not in {"check", "import", "analyze", "publish", "update"}:
+                raise CatalogError("Неизвестная операция с прайсом")
+            options = {}
+            if mode in {"publish", "analyze"}:
+                snapshots = self.repository.snapshots(unit, source["id"], limit=1)
+                if not snapshots:
+                    raise CatalogError("Сначала примите снимок прайса")
+                options = {"publication_snapshot_id": str(snapshots[0]["id"])}
             upload = None
             if stream is not None:
                 if mode != "import" or Path(filename).suffix.lower() != ".xlsx":
@@ -158,7 +191,7 @@ class SourceImport:
                     "original_filename": filename.replace("\\", "/").split("/")[-1][:200],
                     "received_at": datetime.now(UTC).isoformat(),
                 }
-            job = self.repository.queue(unit, source, mode, upload)
+            job = self.repository.queue(unit, source, mode, upload, **options)
             if stream is not None:
                 run_id = job["supplier_run_id"]
                 size, sha = self.stage(run_id, stream)
@@ -172,14 +205,114 @@ class SourceImport:
         self.notify(job["id"])
         return self.report(job["id"])
 
+    def schedule(self, now: datetime | None = None) -> int:
+        """Переносит каждый наступивший срок в задание с блокировкой источника."""
+        now = now or datetime.now(UTC)
+        queued = []
+        with self.store.transaction() as unit:
+            for source in self.repository.due_sources(unit, now):
+                sid = source["id"]
+                active = self.repository.latest_job(unit, sid, active=True)
+                if active:
+                    run = unit.get("source_runs", active["supplier_run_id"])
+                    if run["counters"]["mode"] == "update":
+                        unit.update("sources", sid, schedule_next_at=next_source_run(source, now))
+                    continue
+                if self.repository.interrupted(unit, sid):
+                    continue
+                job = self.repository.queue(
+                    unit,
+                    source,
+                    "update",
+                    trigger="schedule",
+                    scheduled_at=source["schedule_next_at"].isoformat(),
+                )
+                unit.update("sources", sid, schedule_next_at=next_source_run(source, now))
+                queued.append(job["id"])
+        for job_id in queued:
+            self.notify(job_id)
+        return len(queued)
+
+    def resume(self, job_id) -> dict:
+        """Возвращает остановленную операцию в очередь без повторной публикации порций."""
+        with self.store.transaction() as unit:
+            report = self.repository.report(unit, job_id)
+            source = self.read_source(unit, report["source"]["id"], lock=True)
+            job = unit.get("ingest_jobs", job_id, lock=True)
+            run = unit.get("source_runs", report["run"]["id"], lock=True)
+            counters = run["counters"]
+            if not source["enabled"] or source["access_policy"] == "blocked":
+                raise ConflictError("Источник отключён")
+            if job["status"] not in {"canceled", "failed"} or (
+                self.repository.latest_job(unit, source["id"], active=True)
+            ):
+                raise ConflictError(
+                    "Продолжить можно только прерванное задание свободного источника"
+                )
+            if counters.get("publication_phase") == "done":
+                raise ConflictError("Публикация уже завершена")
+            if not counters.get("publication_snapshot_id") and counters["acquisition"] == "manual":
+                if not self.staged_path(run["id"]).is_file():
+                    raise ConflictError("Срок хранения файла истёк. Загрузите его заново.")
+            unit.update("source_runs", run["id"], status="pending", finished_at=None)
+            unit.update(
+                "ingest_jobs", job["id"], status="queued", finished_at=None, cancel_requested=False
+            )
+            unit.event(job["id"], "source.resumed", "Продолжаю с сохранённой контрольной точки")
+        self.notify(job_id)
+        return self.report(job_id)
+
     def submit_local(self, source_key: str, path: Path) -> dict:
         """Использует ту же ручную очередь из CLI без обращения к сайту."""
+        source_id = self.source_id(source_key)
+        with path.open("rb") as stream:
+            return self.submit(source_id, "import", stream=stream, filename=path.name)
+
+    def source_id(self, source_key: str):
+        """Разрешает стабильный ключ настройки при вызове CLI."""
         with self.store.transaction() as unit:
             sources = unit.all("sources", source_key=source_key)
             if not sources:
                 raise CatalogError("Источник прайса не найден")
-        with path.open("rb") as stream:
-            return self.submit(sources[0]["id"], "import", stream=stream, filename=path.name)
+            return sources[0]["id"]
+
+    def groups(self, source_id, after, limit) -> dict:
+        """Отдаёт одну страницу спорных правил для ручной проверки."""
+        with self.store.readonly() as unit:
+            source = self.read_source(unit, source_id)
+            items = self.publication.repository.group_page(
+                unit, source["id"], after=after, limit=limit
+            )
+        return json_value(
+            {
+                "items": items,
+                "after": items[-1]["external_category_key"] if len(items) == limit else None,
+            }
+        )
+
+    def group_approval(self, source_id, mapping_id, category_id, create) -> dict:
+        """Проверяет принадлежность правила источнику и фиксирует ручное решение."""
+        with self.store.transaction() as unit:
+            source = self.read_source(unit, source_id, lock=True)
+            if self.repository.latest_job(unit, source["id"], active=True):
+                raise ConflictError("Дождитесь окончания текущего задания источника")
+            mapping = unit.get("category_source_mappings", mapping_id, lock=True)
+            if mapping["source_id"] != source["id"] or mapping["status"] != "ambiguous":
+                raise ConflictError("Доступно только спорное соответствие выбранного источника")
+            return json_value(
+                self.publication.groups.approve(unit, mapping, category_id, create=create)
+            )
+
+    def issues(self, snapshot_id, after, limit) -> dict:
+        """Отдаёт страницу позиций, требующих проверки, с причинами и реквизитами."""
+        with self.store.readonly() as unit:
+            snapshot = unit.get("source_catalog_snapshots", snapshot_id)
+            items = self.publication.repository.issues(
+                unit, snapshot["id"], after=after, limit=limit
+            )
+        return json_value(
+            {"items": items, "after": items[-1]["ens_number"] if len(items) == limit else None}
+        )
 
     def notify(self, job_id) -> None:
         """Передаёт уже зафиксированное задание существующему worker."""
@@ -258,13 +391,13 @@ class SourceImport:
                 raise CatalogError("Задание не относится к источнику прайса")
             if job["status"] == "queued" or job["status"] == "completed_with_issues":
                 run = unit.get("source_runs", job["supplier_run_id"])
-                self.finish(unit, job, run, "canceled", {**run["counters"], "result": "canceled"})
+                counters = run["counters"]
+                if job["status"] == "queued" or counters.get("result") == "confirmation_required":
+                    self.finish(unit, job, run, "canceled", {**counters, "result": "canceled"})
             elif job["status"] == "running":
                 unit.update("ingest_jobs", job_id, status="cancel_requested", cancel_requested=True)
                 unit.event(job["id"], "source.stopping", "Запрошена остановка получения прайса")
         result = self.report(job_id)
-        if result["job"]["status"] == "canceled":
-            self.discard_staged(result["run"]["id"])
         return result
 
     def discard_staged(self, run_id) -> None:
@@ -287,8 +420,11 @@ class SourceImport:
     def checkpoint(self, job_id) -> None:
         """Прерывает чтение длинной книги между порциями строк."""
         with self.store.transaction() as unit:
-            if unit.get("ingest_jobs", job_id)["cancel_requested"]:
+            job = unit.get("ingest_jobs", job_id)
+            if job["cancel_requested"]:
                 raise SourceCanceled
+            if datetime.now(UTC) - job["updated_at"] > timedelta(seconds=10):
+                unit.update("ingest_jobs", job_id)
 
     def finish(self, unit, job: dict, run: dict, status: str, counters: dict) -> None:
         """Фиксирует результат задания и журнала поставщика в одном коммите."""
@@ -311,7 +447,7 @@ class SourceImport:
             job["id"],
             status=status,
             finished_at=now,
-            processed_count=4
+            processed_count=job["operation_total"]
             if status in {"completed", "completed_with_issues"}
             else job["processed_count"],
             error_count=int(status == "failed"),
@@ -355,12 +491,13 @@ class SourceImport:
         """Сохраняет точную причину сбоя и оставляет принятый каталог доступным."""
         counters = {**run["counters"]}
         counters.pop("reason", None)
-        counters["timings"] = (
-            dict(counters.get("timings", {})) if counters.get("confirmation") else {}
-        )
+        counters["timings"] = dict(counters.get("timings", {}))
         try:
-            with TemporaryDirectory(dir=Path(".tmp/temp")) as folder:
-                self.retrieve(job, run, source, counters, Path(folder) / "price.xlsx")
+            if not counters.get("publication_snapshot_id"):
+                with TemporaryDirectory(dir=Path(".tmp/temp")) as folder:
+                    self.retrieve(job, run, source, counters, Path(folder) / "price.xlsx")
+            if counters.get("publication_snapshot_id"):
+                self.publish(job, run, source, counters)
         except (SourceCanceled, SourceAccessError, SourceFormatError) as error:
             canceled = isinstance(error, SourceCanceled)
             result = (
@@ -372,13 +509,14 @@ class SourceImport:
             )
             with self.store.transaction() as unit:
                 fresh = unit.get("ingest_jobs", job["id"], lock=True)
+                saved = unit.get("source_runs", run["id"])["counters"]
                 self.finish(
                     unit,
                     fresh,
                     run,
                     "canceled" if canceled else "failed",
                     {
-                        **counters,
+                        **(saved if counters.get("publication_snapshot_id") else counters),
                         "result": result,
                         "reason": str(error) or "Операция остановлена",
                     },
@@ -390,22 +528,75 @@ class SourceImport:
             with self.store.transaction() as unit:
                 fresh = unit.get("ingest_jobs", job["id"], lock=True)
                 if fresh["status"] != "completed":
+                    saved = unit.get("source_runs", run["id"])["counters"]
                     self.finish(
                         unit,
                         fresh,
                         run,
                         "failed",
                         {
-                            **counters,
+                            **saved,
                             "result": "storage_error",
-                            "reason": "Не удалось сохранить результат прайса",
+                            "reason": "Не удалось применить порцию каталога"
+                            if saved.get("publication_snapshot_id")
+                            else "Не удалось сохранить результат прайса",
                         },
                     )
         finally:
             with self.store.transaction() as unit:
                 status = unit.get("ingest_jobs", job["id"])["status"]
-            if status in {"completed", "failed", "canceled"}:
+            if status == "completed":
                 self.discard_staged(run["id"])
+
+    def publish(self, job, run, source, counters) -> None:
+        """Возобновляет этап над принятыми строками, обходя скачивание и парсинг."""
+
+        def advance(unit, state, processed, message):
+            """Пишет прогресс в той же транзакции, что карточки и цены."""
+            fresh = unit.get("ingest_jobs", job["id"], lock=True)
+            if fresh["cancel_requested"]:
+                raise SourceCanceled
+            unit.update("ingest_jobs", job["id"], processed_count=processed)
+            unit.update("source_runs", run["id"], status="running", counters=state)
+            if message:
+                unit.event(job["id"], "source.progress", message)
+
+        def finish(unit, state):
+            """Завершает применение одновременно со сменой опубликованного снимка."""
+            fresh = unit.get("ingest_jobs", job["id"], lock=True)
+            if fresh["cancel_requested"]:
+                raise SourceCanceled
+            stats = state.get("publication", {})
+            status = (
+                "completed_with_issues"
+                if any(stats.get(key) for key in ("review", "conflict", "error"))
+                else "completed"
+            )
+            self.finish(unit, fresh, run, status, {**counters, **state})
+
+        with self.store.transaction() as unit:
+            snapshot = unit.get("source_catalog_snapshots", counters["publication_snapshot_id"])
+            latest = self.repository.snapshots(unit, source["id"], limit=1)
+            if not latest or latest[0]["id"] != snapshot["id"]:
+                raise SourceFormatError("Для публикации доступен только последний принятый снимок")
+            counters.update(
+                snapshot_id=str(snapshot["id"]),
+                sha256=snapshot["content_sha256"],
+                price_date=snapshot["price_date"].isoformat(),
+                statistics=snapshot["statistics"],
+                file_name=snapshot["file_name"],
+            )
+            total = snapshot["statistics"]["unique_ens"]
+            unit.update(
+                "ingest_jobs",
+                job["id"],
+                total_count=total,
+                operation_total=total,
+                processed_count=counters.get("publication", {}).get("processed", 0),
+            )
+        self.publication.run(
+            snapshot, source, counters, lambda: self.checkpoint(job["id"]), advance, finish
+        )
 
     def acquire(self, job, run, counters, path, baseline) -> Path | None:
         """Получает общий вход парсера или завершает подтверждённое HTTP 304."""
@@ -493,6 +684,14 @@ class SourceImport:
                     etag=counters["etag"],
                     last_modified=counters["last_modified"],
                 )
+            if counters["mode"] == "update":
+                source = unit.get("sources", snapshot["source_id"])
+                latest = self.repository.snapshots(unit, source["id"], limit=1)[0]
+                if latest["id"] != snapshot["id"]:
+                    raise SourceFormatError("Получен более старый ранее принятый прайс")
+                if source["published_snapshot_id"] != snapshot["id"]:
+                    self.ready_for_publication(unit, fresh, run, counters, snapshot)
+                    return
             self.finish(unit, fresh, run, "completed", counters)
 
     def compare(self, baseline, result) -> dict:
@@ -553,6 +752,8 @@ class SourceImport:
                     raise SourceCanceled
                 self.finish(unit, fresh, run, "completed", {**counters, "result": "checked"})
             return
+        if counters["mode"] == "update" and baseline and result.price_date < baseline["price_date"]:
+            raise SourceFormatError("Получена выгрузка старше действующего прайса")
         comparison = counters.get("completeness", {})
         approval = counters.get("confirmation") or {}
         if comparison.get("reasons") and (
@@ -620,19 +821,25 @@ class SourceImport:
                 raise SourceCanceled
             self.keep_file(path, file, metadata["content_sha256"])
             counters["timings"]["save_seconds"] = round(perf_counter() - start, 3)
-            self.finish(
-                unit,
-                fresh,
-                run,
-                "completed",
-                {
-                    **counters,
-                    "result": "accepted",
-                    "snapshot_id": str(snapshot["id"]),
-                    "file_name": file.name,
-                },
-            )
+            counters.update(result="accepted", snapshot_id=str(snapshot["id"]), file_name=file.name)
+            if counters["mode"] == "update":
+                self.ready_for_publication(unit, fresh, run, counters, snapshot)
+            else:
+                self.finish(unit, fresh, run, "completed", counters)
         self.rotate(source)
+
+    @staticmethod
+    def ready_for_publication(unit, job, run, counters, snapshot) -> None:
+        """Сохраняет контрольную точку между получением и размещением прайса."""
+        counters["publication_snapshot_id"] = str(snapshot["id"])
+        unit.update(
+            "source_runs",
+            run["id"],
+            status="running",
+            counters=counters,
+            input_sha256=snapshot["content_sha256"],
+        )
+        unit.event(job["id"], "source.snapshot_accepted", "Снимок принят, начинается публикация")
 
     def file_destination(self, key, price_date, sha: str) -> Path:
         """Различает разные версии прайса с одинаковой датой."""

@@ -232,6 +232,9 @@ class PriceObservationView(BaseModel):
     verified_amount: Decimal | None
     verified_currency: str | None
     verified_unit: str | None
+    amount_with_vat: Decimal | None = None
+    amount_without_vat: Decimal | None = None
+    price_status: str | None = None
 
 
 class OfferView(BaseModel):
@@ -246,6 +249,12 @@ class OfferView(BaseModel):
     pack_quantity: Decimal | None
     price_history: list[PriceObservationView]
     history_total: int
+    status: str
+    supplier_ens: str | None = None
+    supplier_jde: str | None = None
+    supplier_article: str | None = None
+    supplier_sku: str | None = None
+    supplier_price_date: date | None = None
 
 
 class OffersPage(BaseModel):

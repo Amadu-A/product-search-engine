@@ -23,7 +23,7 @@ def run(settings: Settings | None = None, once=False) -> dict:
     """Ограничивает concurrency, восстанавливает lease и выполняет startup reconciliation."""
     settings = settings or Settings()
     service = build_catalog(settings)
-    last_sync = last_delivery = last_cleanup = float("-inf")
+    last_sync = last_delivery = last_cleanup = last_schedule = float("-inf")
     index_task = None
     futures = set()
     with (
@@ -33,6 +33,9 @@ def run(settings: Settings | None = None, once=False) -> dict:
         while True:
             Path(".tmp/reports/worker-heartbeat").touch()
             service.store.recover(settings.worker_lease_seconds)
+            if time.monotonic() - last_schedule >= 15:
+                service.source_import.schedule()
+                last_schedule = time.monotonic()
             if time.monotonic() - last_cleanup >= 300:
                 service.cleanup_uploads()
                 last_cleanup = time.monotonic()

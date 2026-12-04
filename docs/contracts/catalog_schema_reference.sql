@@ -296,6 +296,7 @@ CREATE TABLE taxonomy_index_state (
     id smallint PRIMARY KEY CHECK(id=1),
     collection_alias text NOT NULL, collection_name text,
     previous_collection_name text, building_collection_name text, indexed_revision bigint,
+    retired_collections text[] NOT NULL DEFAULT '{}',
     embedding_model_revision text, document_version text,
     embedding_dimensions int NOT NULL CHECK(embedding_dimensions > 0),
     taxonomy_fingerprint char(64), last_successful_reconciliation timestamptz,
@@ -306,3 +307,17 @@ CREATE TABLE taxonomy_index_state (
 -- PostgreSQL-триггеры фиксируют изменения категорий и алиасов.
 -- Миграция 0012 сериализует вставки outbox до выделения sequence ID.
 -- триггеры/функции реализует Alembic по ТЗ, а не вручную этим reference SQL.
+--
+-- Дополнения действующей схемы в 0013_supplier_publication.
+-- sources хранит published_snapshot_id, published_at, publication_summary и
+-- schedule_enabled, schedule_period, schedule_weekday (0 — понедельник),
+-- schedule_minute_utc (0..1439), schedule_next_at. Последний принятый снимок
+-- определяется по дате прайса и получения, опубликованный — по явному FK.
+-- offers хранит supplier_snapshot_id, supplier_normalized_id, supplier_article,
+-- supplier_sku и supplier_jde. Ключ (source_id, source_offer_key) остаётся уникальным.
+-- price_observations хранит supplier_snapshot_id, amount_with_vat, amount_without_vat
+-- и price_status. У источников с опубликованным снимком уникальна пара
+-- (offer_id, supplier_snapshot_id). У архива уникальна пара (offer_id, raw_record_id).
+-- Отсутствующие валюта и единица могут оставаться NULL в price_history.
+-- source_publication_issues содержит диагностические строки по ключу (snapshot_id, ens_number).
+-- ingest_jobs.preparation_pending и ingest_job_files.prepared_rows хранят прогресс подготовки.

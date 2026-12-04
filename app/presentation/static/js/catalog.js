@@ -224,7 +224,15 @@ function historicalPrice(point) {
   const currency = point.verified_currency ?? point.currency;
   const unit = point.verified_unit ?? point.sale_unit;
   const date = priceDate(point);
+  if (point.price_status === 'on_request') return `${date} · По запросу`;
+  if (point.price_status === 'missing') return `${date} · Цена отсутствует в прайсе`;
   if (amount === null) return `${date} · Некорректная цена: ${point.raw_price || 'значение отсутствует'}`;
+  if (point.price_status === 'numeric') {
+    const vat = point.amount_with_vat;
+    const net = point.amount_without_vat;
+    return [date, vat == null ? null : formatPrice(vat, currency) + ' с НДС',
+      net == null ? null : formatPrice(net, currency) + ' без НДС'].filter(Boolean).join(' · ');
+  }
   const verification = point.valid_from ? 'подтверждённое наблюдение' : 'наблюдение из источника';
   return `${date} · ${formatPrice(amount, currency)}${unit ? ` / ${unit}` : ''} · ${verification}`;
 }
@@ -238,11 +246,33 @@ function showOffer(offer, offerOffset) {
   const currency = point?.verified_currency ?? point?.currency;
   const unit = point?.verified_unit ?? point?.sale_unit;
   if (amount != null) head.append(element('strong', `${formatPrice(amount, currency)}${unit ? ` / ${unit}` : ''}`));
-  card.append(head, element('p', offer.source_name, 'muted'));
+  if (point?.price_status === 'on_request') head.append(element('strong', 'По запросу'));
+  card.append(head);
+  if (offer.supplier_ens) {
+    const identifiers = ['ЕНС ' + offer.supplier_ens,
+      offer.supplier_jde && 'JDE ' + offer.supplier_jde,
+      offer.supplier_sku && 'SKU ' + offer.supplier_sku,
+      offer.supplier_article && 'Артикул поставщика ' + offer.supplier_article];
+    card.append(element('p', identifiers.filter(Boolean).join(' · '), 'muted'));
+    card.append(element('p', offer.status === 'unavailable' ? 'Отсутствует в последнем прайсе' :
+      'В принятом прайсе', 'muted'));
+    if (point?.price_status === 'numeric') {
+      const parts = [
+        point.amount_with_vat == null ? null : formatPrice(point.amount_with_vat, currency) + ' с НДС',
+        point.amount_without_vat == null ? null : formatPrice(point.amount_without_vat, currency) + ' без НДС',
+      ];
+      card.append(element('p', parts.filter(Boolean).join(' · '), 'muted'));
+    }
+  } else {
+    card.append(element('p', offer.source_name, 'muted'));
+  }
   if (amount != null && !currency) card.append(element('small', 'Валюта не указана', 'catalog-card__date'));
   if (offer.origin_url) card.append(sourceLink(offer.origin_url, offer.original_name || 'Страница предложения'));
   else if (offer.original_name) card.append(element('p', offer.original_name));
-  if (point) card.append(element('small', priceDate(point), 'catalog-card__date'));
+  if (offer.supplier_price_date) {
+    card.append(element('small', 'Прайс от ' + new Date(offer.supplier_price_date + 'T00:00:00Z')
+      .toLocaleDateString('ru', {timeZone:'UTC'}), 'catalog-card__date'));
+  } else if (point) card.append(element('small', priceDate(point), 'catalog-card__date'));
   if (!offer.price_history.length) {
     card.append(element('p', 'История цен отсутствует', 'muted'));
     return card;

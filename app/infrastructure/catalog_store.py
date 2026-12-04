@@ -389,6 +389,17 @@ class CatalogSession:
             .values(job_id=job_id, file_id=file_id, source_run_id=run_id)
         )
 
+    def file_source_run(self, job_id, file_id) -> dict | None:
+        """Читает SourceRun файла при продолжении его подготовки."""
+        links, runs = (self.table(n) for n in ("ingest_job_source_runs", "source_runs"))
+        query = (
+            sa.select(runs)
+            .join(links, links.c.source_run_id == runs.c.id)
+            .where(links.c.job_id == job_id, links.c.file_id == file_id)
+        )
+        row = self.connection.execute(query).mappings().first()
+        return dict(row) if row else None
+
     def supplier_selection_events(self, job_id, selection: dict) -> None:
         """Сохраняет причины отбора одной пакетной записью событий."""
         if selection:
@@ -407,7 +418,7 @@ class CatalogSession:
                 ],
             )
 
-    def supplier_diagnostics(self, job_id, item_id=None) -> dict:
+    def supplier_diagnostics(self, job_id, item_id=None, item_ids=None) -> dict:
         """Возвращает решение отбора и результат обогащения последней операции."""
         events = self.table("ingest_job_events")
         query = sa.select(events.c.item_id, events.c.type, events.c.data, events.c.event_id).where(
@@ -419,6 +430,8 @@ class CatalogSession:
         )
         if item_id:
             query = query.where(events.c.item_id == item_id)
+        if item_ids is not None:
+            query = query.where(events.c.item_id.in_(item_ids))
         query = query.ext(distinct_on(events.c.item_id, events.c.type)).order_by(
             events.c.item_id, events.c.type, events.c.event_id.desc()
         )
@@ -887,7 +900,16 @@ class CatalogSession:
         return result
 
     def items_page(
-        self, job_id, status, query: str, offset: int, limit: int, include_archived: bool = False
+        self,
+        job_id,
+        status,
+        query: str,
+        offset: int,
+        limit: int,
+        include_archived: bool = False,
+        *,
+        after=None,
+        with_total=True,
     ) -> dict:
         """SQL join/pagination таблицы items без обхода каждого raw отдельным запросом."""
         items, norm, categories = (
@@ -908,11 +930,15 @@ class CatalogSession:
                 condition.append(~self.technical_errors(items))
         if query:
             condition.append(norm.c.normalized_name.icontains(query, autoescape=True))
+        if after:
+            condition.append(sa.tuple_(items.c.file_id, items.c.item_position) > tuple(after))
         source = items.outerjoin(norm, norm.c.id == items.c.normalized_record_id).outerjoin(
             categories, categories.c.id == items.c.category_id
         )
-        total = self.connection.scalar(
-            sa.select(sa.func.count()).select_from(source).where(*condition)
+        total = (
+            self.connection.scalar(sa.select(sa.func.count()).select_from(source).where(*condition))
+            if with_total
+            else None
         )
         statement = (
             sa.select(
@@ -937,6 +963,45 @@ class CatalogSession:
             "offset": offset,
             "limit": limit,
         }
+
+    def report_counts(self, job_id) -> tuple[dict, dict]:
+        """Агрегирует весь отчёт в SQL без передачи списка позиций Python."""
+        job_id = UUID(str(job_id))
+        items = self.table("ingest_job_items")
+        statuses = self.connection.execute(
+            sa.select(items.c.status, sa.func.count())
+            .where(items.c.job_id == job_id)
+            .group_by(items.c.status)
+        )
+        codes = sa.func.jsonb_array_elements_text(items.c.issue_codes).table_valued("code")
+        codes = codes.render_derived().lateral()
+        issues = self.connection.execute(
+            sa.select(codes.c.code, sa.func.count())
+            .select_from(items.join(codes, sa.true()))
+            .where(items.c.job_id == job_id)
+            .group_by(codes.c.code)
+        )
+        return dict(statuses.all()), dict(issues.all())
+
+    def diagnostic_retention(self, cutoff: datetime) -> dict:
+        """Считает удаляемые по сроку технические сообщения без изменений в журнале."""
+        jobs, events = (self.table(n) for n in ("ingest_jobs", "ingest_job_events"))
+        query = (
+            sa.select(events.c.type, sa.func.count())
+            .join(jobs, jobs.c.id == events.c.job_id)
+            .where(
+                jobs.c.status.in_(("completed", "completed_with_issues")),
+                jobs.c.finished_at < cutoff,
+                events.c.occurred_at < cutoff,
+                events.c.level == "info",
+                events.c.item_id.is_(None),
+                events.c.type.in_(("job.started", "job.prepared", "source.progress")),
+                events.c.data == {},
+            )
+            .group_by(events.c.type)
+        )
+        counts = dict(self.connection.execute(query).all())
+        return {"cutoff": cutoff, "counts": counts, "total": sum(counts.values())}
 
     def request_reindex(self) -> None:
         """Записывает события для всех категорий; worker проверяет SQL snapshot заново."""
@@ -983,6 +1048,7 @@ class CatalogSession:
         table = self.table("products")
         conditions = [table.c.status != "retired"]
         if query := query.strip():
+            exact = self.exact_product_codes(query)
             search = [
                 table.c.canonical_name.icontains(query, autoescape=True),
                 table.c.mpn.icontains(query, autoescape=True),
@@ -1024,7 +1090,7 @@ class CatalogSession:
                     )
                 )
             )
-            conditions.append(sa.or_(*search))
+            conditions.append(table.c.id.in_(exact) if exact is not None else sa.or_(*search))
         if uncategorized:
             conditions.append(table.c.category_id.is_(None))
         elif category_id:
@@ -1068,6 +1134,37 @@ class CatalogSession:
             "limit": limit,
         }
 
+    def exact_product_codes(self, query: str):
+        """Ищет точный идентификатор по индексам и сохраняет текстовый поиск для остальных строк."""
+        from app.domain.catalog import normalized_key
+
+        products, offers = (self.table(n) for n in ("products", "offers"))
+        key = query.lower()
+        exact = (
+            sa.select(products.c.id)
+            .where(
+                products.c.status != "retired", products.c.normalized_mpn == normalized_key(query)
+            )
+            .union(
+                sa.select(offers.c.product_id).where(
+                    offers.c.supplier_normalized_id.is_not(None),
+                    offers.c.status != "retired",
+                    sa.func.lower(offers.c.source_offer_key) == key,
+                ),
+                *(
+                    sa.select(offers.c.product_id).where(
+                        offers.c[column].is_not(None),
+                        offers.c.status != "retired",
+                        sa.func.lower(offers.c[column]) == key,
+                    )
+                    for column in ("supplier_jde", "supplier_article", "supplier_sku")
+                ),
+            )
+            .subquery()
+        )
+        matches = sa.select(exact.c.id).where(exact.c.id.is_not(None))
+        return matches if self.connection.scalar(sa.select(matches.exists())) else None
+
     def catalog_offer_summary(self, rows: list[dict]) -> None:
         """Суммирует продавцов и последнее сохранённое наблюдение только для страницы."""
         if not rows:
@@ -1080,7 +1177,16 @@ class CatalogSession:
         sellers = (
             sa.select(
                 offers.c.product_id,
-                sa.func.count(sa.distinct(offers.c.seller_id)).label("quantity"),
+                sa.func.count(
+                    sa.distinct(
+                        sa.func.coalesce(
+                            offers.c.seller_id,
+                            sa.case(
+                                (offers.c.supplier_normalized_id.is_not(None), offers.c.source_id)
+                            ),
+                        )
+                    )
+                ).label("quantity"),
             )
             .where(condition)
             .group_by(offers.c.product_id)
@@ -1202,8 +1308,16 @@ class CatalogSession:
         self, product_id: UUID, offset: int, limit: int, history_offset: int, history_limit: int
     ) -> dict | None:
         """Читает предложения с продавцами и ограниченной историей за два набора строк."""
-        products, offers, sellers, sources = (
-            self.table(n) for n in ("products", "offers", "sellers", "sources")
+        products, offers, sellers, sources, snapshots, norm = (
+            self.table(n)
+            for n in (
+                "products",
+                "offers",
+                "sellers",
+                "sources",
+                "source_catalog_snapshots",
+                "normalized_records",
+            )
         )
         product_id = self.resolve_product_id(product_id)
         if not self.connection.scalar(
@@ -1219,11 +1333,21 @@ class CatalogSession:
         query = (
             sa.select(
                 offers,
-                sellers.c.legal_name.label("seller_name"),
+                sa.case(
+                    (offers.c.supplier_normalized_id.is_not(None), offers.c.source_offer_key)
+                ).label("supplier_ens"),
+                sa.func.coalesce(
+                    sellers.c.legal_name,
+                    sa.case((offers.c.supplier_normalized_id.is_not(None), sources.c.name)),
+                ).label("seller_name"),
                 sources.c.name.label("source_name"),
+                snapshots.c.price_date.label("supplier_price_date"),
+                norm.c.attributes["fields"]["name"].astext.label("original_name"),
             )
             .outerjoin(sellers, sellers.c.id == offers.c.seller_id)
             .join(sources, sources.c.id == offers.c.source_id)
+            .outerjoin(snapshots, snapshots.c.id == offers.c.supplier_snapshot_id)
+            .outerjoin(norm, norm.c.id == offers.c.supplier_normalized_id)
             .where(condition)
             .order_by(offers.c.created_at, offers.c.id)
             .offset(offset)
@@ -1269,7 +1393,12 @@ class CatalogSession:
                 raw.c.origin_url,
             )
             .join(raw, raw.c.id == obs.c.raw_record_id)
-            .where(obs.c.offer_id.in_(by_offer), self.observation_matches(obs, product_id))
+            .where(
+                obs.c.offer_id.in_(
+                    [key for key, row in by_offer.items() if not row["supplier_normalized_id"]]
+                ),
+                self.observation_matches(obs, product_id),
+            )
             .ext(distinct_on(obs.c.offer_id))
             .order_by(
                 obs.c.offer_id,
@@ -1313,6 +1442,7 @@ class CatalogSession:
                     obs.c.raw_price.is_not(None),
                     obs.c.amount.is_not(None),
                     history.c.id.is_not(None),
+                    obs.c.supplier_snapshot_id.is_not(None),
                 ),
             )
             .subquery()
@@ -1368,19 +1498,27 @@ class CatalogSession:
             "normalized_records": ("normalized_records", ("raw_record_id", "normalizer_version")),
             "offers": ("offers", ("source_id", "source_offer_key")),
             "price_observations": ("price_observations", ("offer_id", "raw_record_id")),
+            "supplier_price_observations": (
+                "price_observations",
+                ("offer_id", "supplier_snapshot_id"),
+            ),
         }
         result = {}
         for name, (table_name, fields) in keys.items():
             table = self.table(table_name)
             columns = [table.c[field] for field in fields]
+            filters = [column.is_not(None) for column in columns]
+            if name == "price_observations":
+                filters.append(table.c.supplier_snapshot_id.is_(None))
             groups = (
                 sa.select(*columns)
-                .where(*(column.is_not(None) for column in columns))
+                .where(*filters)
                 .group_by(*columns)
                 .having(sa.func.count() > 1)
                 .subquery()
             )
             result[name] = self.connection.scalar(sa.select(sa.func.count()).select_from(groups))
+        result["price_observations"] += result.pop("supplier_price_observations")
         return result
 
     def related(self, table_name: str, column: str, identifiers: list, *fields: str) -> list[dict]:
@@ -1818,14 +1956,7 @@ class CatalogSession:
     ) -> tuple[dict | None, dict]:
         """Захватывает ограниченные поисковые ключи до чтения и записи карточки."""
         lookup = identity_retrieval_keys(profile)
-        if lookup:
-            self.connection.execute(
-                sa.text("""SELECT pg_advisory_xact_lock(lock_id) FROM (
-                  SELECT DISTINCT hashtextextended('product-identity:' || key, 0) AS lock_id
-                  FROM unnest(CAST(:keys AS text[])) AS items(key) ORDER BY lock_id
-                ) AS ordered"""),
-                {"keys": lookup},
-            )
+        self.lock_identity_keys(lookup)
         products = self.table("products")
         candidates = {
             p["id"]: (p, facts) for p, facts in self.confirmed_identity_candidates(profile)
@@ -1869,6 +2000,17 @@ class CatalogSession:
         )
         selected = decision.pop("product_id")
         return candidates[selected][0] if selected else None, decision
+
+    def lock_identity_keys(self, keys: list[str]) -> None:
+        """Сериализует поиск и создание по проверяемым ключам в стабильном порядке."""
+        if keys:
+            self.connection.execute(
+                sa.text("""SELECT pg_advisory_xact_lock(lock_id) FROM (
+                  SELECT DISTINCT hashtextextended('product-identity:' || key, 0) AS lock_id
+                  FROM unnest(CAST(:keys AS text[])) AS items(key) ORDER BY lock_id
+                ) AS ordered"""),
+                {"keys": keys},
+            )
 
     def remember_identity(self, product_id, profile: dict) -> None:
         """Пишет исходные факты в пустые поля и актуализирует индекс Product."""

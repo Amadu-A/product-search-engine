@@ -26,6 +26,15 @@ from app.infrastructure.sources.santech.rules import (
 
 VERSION = "santech-xlsx-v2"
 HEADER_SCAN_ROWS = 128
+EXPLICIT_FIELDS = (
+    "mpn",
+    "sku",
+    "manufacturer",
+    "series",
+    "model",
+    "mark",
+    "technical_characteristics",
+)
 
 
 class SantechParser:
@@ -245,7 +254,8 @@ class SantechParser:
             "on_request": sum("on_request" in r["values"]["price_flags"].values() for r in rows),
             "priced_rows": sum("numeric" in r["values"]["price_flags"].values() for r in rows),
         }
-        return SourcePriceList(price_date, rows, groups, counts, issues, VERSION)
+        version = VERSION + "-identifiers" if columns.keys() & set(EXPLICIT_FIELDS) else VERSION
+        return SourcePriceList(price_date, rows, groups, counts, issues, version)
 
     def product(self, cells, row, sheet, price_date, path) -> dict:
         """Сохраняет значения ячеек и нормализует только общеупотребительные поля."""
@@ -254,6 +264,9 @@ class SantechParser:
         values["info_url"] = info_link(raw.get("info"))
         for field in ("ens_number", "jde_number", "article"):
             values[field] = identifier(cells[field]) if field in cells else None
+        for field in EXPLICIT_FIELDS:
+            if field in cells:
+                values[field] = identifier(cells[field])
         flags = {}
         for field in PRICES:
             values[field], flags[field] = prices(raw.get(field))

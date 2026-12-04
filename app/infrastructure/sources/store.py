@@ -69,6 +69,15 @@ class SourceStore:
         )
         return unit.connection.scalar(query)
 
+    def published_date(self, unit, snapshot_id):
+        """Показывает дату именно опубликованного прайса без чтения дерева снимка."""
+        if not snapshot_id:
+            return None
+        table = unit.table("source_catalog_snapshots")
+        return unit.connection.scalar(
+            sa.select(table.c.price_date).where(table.c.id == snapshot_id)
+        )
+
     def latest_error(self, unit, source_id) -> str | None:
         """Сохраняет видимость последней ошибки после удачных операций."""
         runs = unit.table("source_runs")
@@ -128,10 +137,42 @@ class SourceStore:
             query = query.where(items.c.ens_number == ens)
         if jde is not None:
             query = query.where(items.c.jde_number == jde)
-        return [dict(row) for row in unit.connection.execute(query).mappings()]
+        date = unit.get("source_catalog_snapshots", snapshot_id)["price_date"].isoformat()
+        result = []
+        for row in unit.connection.execute(query).mappings():
+            record = dict(row)
+            record["payload"] = {**record["payload"], "price_date": date}
+            record["attributes"]["fields"]["price_date"] = date
+            result.append(record)
+        return result
+
+    def previous_content(self, unit, snapshot_id, version, batch: list[dict]) -> dict:
+        """Даёт ссылки прежнего снимка для одинаковых ячеек, включая записи до миграции."""
+        if not snapshot_id:
+            return {}
+        items, norm, raw = (
+            unit.table(name)
+            for name in ("source_catalog_rows", "normalized_records", "raw_records")
+        )
+        query = (
+            sa.select(items.c.ens_number, norm.c.id, raw.c.payload)
+            .join(norm, norm.c.id == items.c.normalized_id)
+            .join(raw, raw.c.id == norm.c.raw_record_id)
+            .where(
+                items.c.snapshot_id == snapshot_id,
+                norm.c.normalizer_version == version,
+                items.c.ens_number.in_({r["values"]["ens_number"] for r in batch}),
+            )
+        )
+        return {
+            (key, fingerprint(row["cells"])): norm_id
+            for key, norm_id, row in unit.connection.execute(query)
+        }
 
     def save(self, unit, source: dict, run: dict, metadata: dict, result) -> dict:
         """Пишет снимок и все размещения одной транзакцией с повторным использованием raw."""
+        versions = self.snapshots(unit, source["id"], limit=1)
+        previous = versions[0]["id"] if versions else None
         snapshot = unit.add(
             "source_catalog_snapshots",
             **metadata,
@@ -148,37 +189,45 @@ class SourceStore:
         )
         for start in range(0, len(result.rows), 1500):
             raw_rows, normalized_rows, links = {}, {}, []
-            for row in result.rows[start : start + 1500]:
-                fields = {k: v for k, v in row["values"].items() if k != "category_path"}
+            batch = result.rows[start : start + 1500]
+            reused = self.previous_content(unit, previous, result.version, batch)
+            for row in batch:
+                fields = {
+                    k: v
+                    for k, v in row["values"].items()
+                    if k not in {"category_path", "price_date"}
+                }
                 fields["source"] = source["source_key"]
                 ens = fields["ens_number"]
-                payload = {"cells": row["raw"], "price_date": fields["price_date"]}
+                payload = {"cells": row["raw"]}
                 sha = fingerprint(payload)
                 raw_id = uuid5(source["id"], f"price:{ens}:{sha}")
                 norm_id = uuid5(raw_id, result.version)
-                raw_rows[raw_id] = {
-                    "id": raw_id,
-                    "source_id": source["id"],
-                    "first_run_id": run["id"],
-                    "source_key": ens,
-                    "payload_sha256": sha,
-                    "payload": payload,
-                    "collected_at": metadata["downloaded_at"],
-                    "source_reported_date": result.price_date,
-                }
-                normalized_rows[norm_id] = {
-                    "id": norm_id,
-                    "raw_record_id": raw_id,
-                    "normalizer_version": result.version,
-                    "normalized_name": fields["name"],
-                    "brand_candidate": fields["brand"],
-                    "unit_candidate": fields["unit"],
-                    "attributes": {"fields": fields},
-                }
+                fields_id = reused.get((ens, fingerprint(row["raw"])))
+                if fields_id is None:
+                    raw_rows[raw_id] = {
+                        "id": raw_id,
+                        "source_id": source["id"],
+                        "first_run_id": run["id"],
+                        "source_key": ens,
+                        "payload_sha256": sha,
+                        "payload": payload,
+                        "collected_at": metadata["downloaded_at"],
+                        "source_reported_date": result.price_date,
+                    }
+                    normalized_rows[norm_id] = {
+                        "id": norm_id,
+                        "raw_record_id": raw_id,
+                        "normalizer_version": result.version,
+                        "normalized_name": fields["name"],
+                        "brand_candidate": fields["brand"],
+                        "unit_candidate": fields["unit"],
+                        "attributes": {"fields": fields},
+                    }
                 links.append(
                     {
                         "snapshot_id": snapshot["id"],
-                        "normalized_id": norm_id,
+                        "normalized_id": fields_id or norm_id,
                         "sheet_name": row["sheet"],
                         "row_number": row["row"],
                         "ens_number": ens,
@@ -187,17 +236,57 @@ class SourceStore:
                         "is_primary": row["primary"],
                     }
                 )
-            unit.connection.execute(insert(raw).on_conflict_do_nothing(), list(raw_rows.values()))
-            unit.connection.execute(
-                insert(norm).on_conflict_do_nothing(), list(normalized_rows.values())
-            )
+            if raw_rows:
+                unit.connection.execute(
+                    insert(raw).on_conflict_do_nothing(), list(raw_rows.values())
+                )
+                unit.connection.execute(
+                    insert(norm).on_conflict_do_nothing(), list(normalized_rows.values())
+                )
             unit.connection.execute(items.insert(), links)
         return snapshot
 
-    def queue(self, unit, source: dict, mode: str, upload: dict | None = None) -> dict:
+    def due_sources(self, unit, now) -> list[dict]:
+        """Блокирует ограниченную порцию расписаний за один цикл существующего worker."""
+        table = unit.table("sources")
+        query = (
+            sa.select(table)
+            .where(
+                table.c.enabled,
+                table.c.schedule_enabled,
+                table.c.published_snapshot_id.is_not(None),
+                table.c.access_policy != "blocked",
+                table.c.schedule_next_at <= now,
+            )
+            .order_by(table.c.schedule_next_at, table.c.id)
+            .with_for_update(skip_locked=True)
+            .limit(5)
+        )
+        return [dict(row) for row in unit.connection.execute(query).mappings()]
+
+    def interrupted(self, unit, source_id) -> dict | None:
+        """Возвращает незавершённое применение снимка, которое нужно продолжить."""
+        jobs, runs = (unit.table(name) for name in ("ingest_jobs", "source_runs"))
+        query = (
+            sa.select(jobs)
+            .join(runs, runs.c.id == jobs.c.supplier_run_id)
+            .where(
+                runs.c.source_id == source_id,
+                jobs.c.status.in_(("canceled", "failed")),
+                runs.c.counters["publication_snapshot_id"].astext.is_not(None),
+                runs.c.counters["mode"].astext.in_(("publish", "update")),
+            )
+            .limit(1)
+        )
+        row = unit.connection.execute(query).mappings().first()
+        return dict(row) if row else None
+
+    def queue(self, unit, source: dict, mode: str, upload: dict | None = None, **options) -> dict:
         """Привязывает запуск к общей очереди без параллельных операций одного источника."""
         if self.latest_job(unit, source["id"], active=True):
             raise ConflictError("Источник уже проверяется или обновляется")
+        if mode != "check" and self.interrupted(unit, source["id"]):
+            raise ConflictError("Сначала продолжите прерванную публикацию этого источника")
         run = unit.add(
             "source_runs",
             source_id=source["id"],
@@ -211,6 +300,7 @@ class SourceStore:
                 "adapter": source["adapter_key"],
                 "respect_robots_txt": source["respect_robots_txt"],
                 **(upload or {}),
+                **options,
             },
         )
         job = unit.add(

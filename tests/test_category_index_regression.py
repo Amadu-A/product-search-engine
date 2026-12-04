@@ -63,6 +63,32 @@ def test_alias_move_delete_and_dimension_switch(catalog):
     catalog.index.request("DELETE", "/collections/" + first["collection_name"])
 
 
+def test_retirement_retries_after_failed_qdrant_delete(catalog, monkeypatch):
+    """Перезапуск синхронизации повторяет удаление, сохраняя защищённые поколения."""
+    index = catalog.index
+    oldest = index.sync()["collection_name"]
+    previous = index.sync(force=True)["collection_name"]
+    original = index.discard_collection
+
+    def unreachable(name, protected):
+        """Имитирует отсутствие подтверждения удаления одного старого поколения."""
+        if name == oldest:
+            raise DependencyUnavailable("Синтетический сетевой сбой удаления")
+        return original(name, protected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "discard_collection", unreachable)
+        active = index.sync(force=True)
+    assert active["status"] == "ready" and active["retired_collections"] == [oldest]
+    assert active["previous_collection_name"] == previous
+    repaired = index.sync()
+    assert repaired["retired_collections"] == []
+    assert repaired["embedded"] == 0
+    assert repaired["collection_name"] == active["collection_name"]
+    assert index.request("GET", "/collections/" + previous)
+    assert not index.request("GET", "/collections/" + oldest, missing=True)
+
+
 def test_change_during_embedding_is_pending_until_next_snapshot(catalog, monkeypatch):
     """Событие после snapshot revision не ACK-ается устаревшим worker build."""
     row = catalog.store.categories()[0]

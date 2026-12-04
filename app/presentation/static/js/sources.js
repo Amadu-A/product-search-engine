@@ -10,20 +10,38 @@ let selectedId = new URLSearchParams(location.search).get('source');
 let editing = null;
 let busy = false;
 let poll;
+let groupCursor = '';
+let issueCursor = '';
+let panelKey = '';
+let taxonomy = [];
 const labels = {
   queued: 'В очереди', running: 'Выполняется', cancel_requested: 'Останавливается',
   checked: 'Подключение проверено', accepted: 'Прайс разобран', unchanged: 'Прайс не изменился',
   download_error: 'Ошибка получения', format_error: 'Ошибка формата',
   storage_error: 'Ошибка сохранения', canceled: 'Остановлено',
   confirmation_required: 'Прайс требует подтверждения полноты',
+  published: 'Публикация завершена', groups_analyzed: 'План сопоставления подготовлен',
 };
 const stats = {
   product_rows: 'Товарных строк', unique_ens: 'Уникальных ЕНС', repeat_rows: 'Повторных строк',
   on_request: 'Позиций «По запросу»', directions: 'Направлений', categories: 'Категорий',
-  subcategory_paths: 'Путей подкатегорий', errors: 'Ошибок',
+  subcategory_paths: 'Путей подкатегорий', errors: 'Ошибок парсинга',
+};
+const publicationStats = {
+  published: 'Опубликовано позиций', new_products: 'Новых товаров', matched_products: 'Совпавших товаров',
+  new_offers: 'Новых предложений', changed_prices: 'ЕНС с изменённой ценой', price_events: 'Наблюдений цены',
+  unchanged: 'Неизменившихся', added: 'Новых ЕНС', disappeared: 'Исчезнувших', restored: 'Восстановленных',
+  changed_goods: 'Изменились сведения', changed_groups: 'Изменилось размещение',
+  mapped_groups: 'Групп сопоставлено', mapped_positions: 'Позиций в сопоставленных группах',
+  positions_with_category: 'Позиций с назначенной категорией', identity_reviews: 'Спорных совпадений',
+  proposed_categories: 'Предложено категорий', new_categories: 'Создано категорий',
+  reused_categories: 'Переиспользовано категорий',
+  review: 'На проверке', conflict: 'Конфликтов', error: 'Ошибок публикации',
+  vlm_requests: 'Запросов VLM', search_calls: 'Поисков кандидатов по группам',
 };
 const count = value => value == null ? '—' : value.toLocaleString('ru');
 const time = value => value ? new Date(value).toLocaleString('ru') : '—';
+const runTime = value => value ? new Date(value).toLocaleString('ru', {timeZone:'Europe/Riga', timeZoneName:'short'}) : '—';
 const day = value => value ? value.split('-').reverse().join('.') : '—';
 const current = () => sources.rows.find(row => row.id === selectedId);
 const active = row => ['queued', 'running', 'cancel_requested'].includes(row?.last_job?.status);
@@ -31,10 +49,17 @@ function state(row) {
   if (!row.enabled) return 'Отключён';
   const result = row.last_run?.counters || {};
   if (active(row)) {
+    if (row.last_job.status !== 'running') return labels[row.last_job.status];
+    if (result.publication_phase === 'missing') return 'Проверяется доступность предложений';
+    if (result.publication_phase === 'offers') return 'Сопоставление и публикация товаров и цен';
+    if (result.publication_snapshot_id) return 'Сопоставление групп поставщика';
     if (row.last_job.status === 'running' && result.download_url && !result.sha256) return 'Ссылка на прайс найдена';
     return labels[row.last_job.status];
   }
   if (result.reason?.startsWith('robots.txt')) return 'Получение ограничено robots.txt';
+  if (result.result === 'published' && row.last_job?.status === 'completed_with_issues') {
+    return 'Публикация завершена с замечаниями';
+  }
   return labels[result.result] || 'Не проверено';
 }
 
@@ -96,6 +121,14 @@ function fields(row) {
     ['robots.txt', row.respect_robots_txt ? 'Учитывается' : 'Индивидуальное исключение'],
     ['Последняя успешная проверка', time(row.last_successful_check)],
     ['Последний принятый прайс', day(row.last_snapshot?.price_date)],
+    ['Последний опубликованный прайс', day(row.published_price_date)],
+    ['Последняя публикация', time(row.published_at)],
+    ['Расписание', row.schedule_enabled ? 'Включено' : 'Выключено'],
+    ['Следующий запуск в Риге', runTime(row.schedule_next_at)],
+    ['Позиций в прайсе', count(row.last_snapshot?.statistics.unique_ens)],
+    ['Опубликовано', count(row.publication_summary.published)],
+    ['Требуют проверки', count((row.publication_summary.review || 0) +
+      (row.publication_summary.conflict || 0) + (row.publication_summary.error || 0))],
     ['Найденная ссылка на Excel', link(counters.download_url || row.last_snapshot?.download_url)],
     ['Последняя ошибка', row.last_error || '—'],
   ];
@@ -121,14 +154,22 @@ async function progress(row) {
   const status = state(operation);
   $('#source-start').disabled = busy || !row.enabled || active(operation);
   $('#source-upload').disabled = $('#source-start').disabled;
+  const canPublish = !$('#source-start').disabled && !row.interrupted_job;
+  $('#source-analyze').disabled = !canPublish || !row.last_snapshot;
+  $('#source-publish').disabled = $('#source-analyze').disabled;
+  $('#source-refresh').disabled = !canPublish;
   $('#source-stop').disabled = busy || !['running', 'queued'].includes(job?.status);
+  $('#source-resume').disabled = busy || active(operation) || !(row.interrupted_job ||
+    (['canceled', 'failed'].includes(job?.status) && details?.run.counters.result !== 'confirmation_required'));
+  $('#source-progress').max = job?.operation_total || 4;
   $('#source-progress').value = job?.processed_count || 0;
   $('#source-report').hidden = !href;
   if (href) $('#source-report').href = '/api/v1' + href;
   const counters = details?.run.counters || {};
   $('#source-file').textContent = counters.original_filename || counters.file_name ||
     (counters.bytes ? (counters.bytes / 1048576).toFixed(1) + ' МиБ' : '');
-  const acquisition = counters.acquisition === 'manual' ? 'Ручная загрузка' : 'Автоматическое скачивание';
+  const acquisition = ['publish', 'analyze'].includes(counters.mode) ? 'Из принятого снимка' :
+    counters.acquisition === 'manual' ? 'Ручная загрузка' : 'Автоматическое скачивание';
   definitions($('#source-result-meta'), job ? [
     ['Способ получения', acquisition], ['Дата прайса', day(counters.price_date)],
     ['SHA-256', counters.sha256 || '—'], ['Результат проверки', counters.reason || status],
@@ -144,13 +185,99 @@ async function progress(row) {
     `ЕНС — ${count(comparison.previous_ens)} → ${count(comparison.current_ens)}.`,
   ].map(reason => element('li', reason)) : []));
   const data = counters.statistics;
-  $('#source-stats').replaceChildren(...(data ? Object.entries(stats).map(([key, label]) => {
+  const published = {...counters.group_plan, ...counters.publication};
+  const labelsForCounters = counters.group_plan || counters.publication ? {...stats, ...publicationStats} : stats;
+  $('#source-stats').replaceChildren(...(data ? Object.entries(labelsForCounters).map(([key, label]) => {
     const row = document.createElement('div');
-    row.append(element('dt', label), element('dd', count(data[key])));
+    row.append(element('dt', label), element('dd', count(data[key] ?? published[key] ?? 0)));
     return row;
   }) : []));
   $('#source-events').replaceChildren(...(details?.events || []).map(event => element('li', event.message)));
-  $('#source-progress-label').textContent = status;
+  $('#source-progress-label').textContent = job && counters.publication_snapshot_id ?
+    `${status} · ${count(job.processed_count)} / ${count(job.operation_total)}` : status;
+  $('#source-issues').hidden = !counters.snapshot_id ||
+    !(published.review || published.conflict || published.error);
+  const nextKey = row.id + ':' + (job?.id || '');
+  if (panelKey !== nextKey) {
+    panelKey = nextKey;
+    $('#source-plan').open = false;
+    $('#source-issues').open = false;
+  }
+}
+
+async function groupPage(after = '') {
+  const row = current();
+  if (!row) return;
+  const path = '/supplier-sources/' + row.id + '/groups';
+  const data = await api(path + '?after=' + encodeURIComponent(after));
+  if (current()?.id !== row.id) return;
+  groupCursor = data.after;
+  $('#source-group-next').hidden = !groupCursor;
+  if (!data.items.length) {
+    $('#source-group-items').replaceChildren(element('li', 'Спорных групп на этой странице нет'));
+    return;
+  }
+  if (!taxonomy.length) taxonomy = await api('/categories/tree');
+  const byId = new Map(taxonomy.filter(category => category.is_active && category.is_assignable)
+    .map(category => [category.id, category]));
+  $('#source-group-items').replaceChildren(...data.items.map(mapping => {
+    const {evidence} = mapping;
+    const li = element('li');
+    li.append(element('strong', evidence.goods_type || 'Тип не определён'),
+      element('p', [...evidence.source_path, count(evidence.positions) + ' поз.'].join(' · ')),
+      element('p', evidence.examples.join(' · '), 'muted'));
+    const options = new Set([evidence.suggested_id, ...evidence.candidate_ids,
+      ...(evidence.inference?.candidates || [])]);
+    const selectCategory = element('select');
+    selectCategory.setAttribute('aria-label', 'Категория для ' + evidence.goods_type);
+    const search = element('input');
+    search.type = 'search';
+    search.placeholder = 'Поиск категории';
+    search.setAttribute('aria-label', 'Поиск категории для ' + evidence.goods_type);
+    const approve = element('button', 'Утвердить категорию');
+    approve.type = 'button';
+    function categoryOptions() {
+      const query = search.value.trim().toLocaleLowerCase('ru');
+      const matches = Array.from(byId.values()).filter(category =>
+        query ? category.path_names.join(' → ').toLocaleLowerCase('ru').includes(query) :
+          options.has(category.id)).slice(0, 25);
+      selectCategory.replaceChildren(new Option('Выберите категорию', ''),
+        ...matches.map(category => new Option(category.path_names.join(' → '), category.id)));
+      approve.disabled = true;
+    }
+    categoryOptions();
+    search.addEventListener('input', categoryOptions);
+    selectCategory.addEventListener('change', () => { approve.disabled = !selectCategory.value; });
+    async function apply(body) {
+      await api(path + '/' + mapping.id + '/approve', {method:'POST', body:JSON.stringify(body)});
+      notice('Соответствие сохранено. Оно применяется при следующей публикации.');
+      await groupPage(after);
+    }
+    approve.addEventListener('click', () => apply({category_id:selectCategory.value}).catch(fail));
+    const toolbar = element('div', undefined, 'toolbar');
+    toolbar.append(search, selectCategory, approve);
+    li.append(toolbar);
+    if (evidence.proposal) {
+      const create = element('button', 'Создать ' + evidence.proposal.path.join(' → '));
+      create.type = 'button';
+      create.addEventListener('click', () => {
+        if (window.confirm(create.textContent + '?')) apply({create:true}).catch(fail);
+      });
+      li.append(element('p', evidence.proposal.reason, 'muted'), create);
+    }
+    return li;
+  }));
+}
+
+async function issuePage(after = '') {
+  const id = current()?.last_run?.counters?.snapshot_id;
+  if (!id) return;
+  const data = await api('/supplier-snapshots/' + id + '/issues?after=' + encodeURIComponent(after));
+  issueCursor = data.after;
+  $('#source-issue-next').hidden = !issueCursor;
+  const rows = data.items.map(row => element('li',
+    [`ЕНС ${row.ens_number}`, row.name, row.evidence.reason].filter(Boolean).join(' · ')));
+  $('#source-issue-items').replaceChildren(...(rows.length ? rows : [element('li', 'Открытых замечаний нет')]));
 }
 
 async function refresh() {
@@ -186,7 +313,8 @@ async function submit(mode) {
   const row = current();
   if (!row || busy) return;
   busy = true;
-  const trigger = $(mode === 'check' ? '#source-check' : '#source-start');
+  const trigger = $({check:'#source-check', import:'#source-start', analyze:'#source-analyze',
+    publish:'#source-publish', update:'#source-refresh'}[mode]);
   trigger.disabled = true;
   try {
     await api('/supplier-sources/' + row.id + '/jobs?mode=' + mode, {method:'POST'});
@@ -211,6 +339,14 @@ function openForm(row) {
   }
   form.elements.enabled.checked = row?.enabled ?? true;
   form.elements.respect_robots_txt.checked = row?.respect_robots_txt ?? true;
+  form.elements.schedule_enabled.checked = row?.schedule_enabled || false;
+  if (row) {
+    form.elements.schedule_period.value = row.schedule_period;
+    form.elements.schedule_weekday.value = row.schedule_weekday;
+    const minutes = row.schedule_minute_utc;
+    form.elements.schedule_time.value = [Math.floor(minutes / 60), minutes % 60]
+      .map(part => String(part).padStart(2, '0')).join(':');
+  }
   $('#source-form-status').textContent = '';
   $('#source-form-title').textContent = editing ? 'Редактировать источник' : 'Добавить источник';
   $('#source-dialog').showModal();
@@ -218,10 +354,15 @@ function openForm(row) {
 
 function formValues() {
   const form = $('#source-form');
+  const [hour, minute] = form.elements.schedule_time.value.split(':').map(Number);
+  const {schedule_time, ...fields} = Object.fromEntries(new FormData(form));
   return {
-    ...Object.fromEntries(new FormData(form)),
+    ...fields,
     enabled: form.elements.enabled.checked,
     respect_robots_txt: form.elements.respect_robots_txt.checked,
+    schedule_enabled: form.elements.schedule_enabled.checked,
+    schedule_weekday: Number(form.elements.schedule_weekday.value),
+    schedule_minute_utc: hour * 60 + minute,
   };
 }
 
@@ -262,6 +403,23 @@ if (isTrusted) {
 } else {
   listen('#source-select', 'change', event => { select(event.target.value); return refresh(); });
   listen('#source-start', 'click', () => submit('import'));
+  listen('#source-analyze', 'click', () => submit('analyze'));
+  listen('#source-publish', 'click', () => submit('publish'));
+  listen('#source-refresh', 'click', () => submit('update'));
+  listen('#source-resume', 'click', async () => {
+    const row = current();
+    const job = row?.interrupted_job || row?.last_job;
+    if (job) await api('/supplier-jobs/' + job.id + '/resume', {method:'POST'});
+    await refresh();
+  });
+  listen('#source-plan', 'toggle', event => {
+    if (event.currentTarget.open) return groupPage();
+  });
+  listen('#source-issues', 'toggle', event => {
+    if (event.currentTarget.open) return issuePage();
+  });
+  listen('#source-group-next', 'click', () => groupPage(groupCursor));
+  listen('#source-issue-next', 'click', () => issuePage(issueCursor));
   listen('#source-upload', 'click', () => $('#source-input').click());
   listen('#source-input', 'change', async event => {
     const input = event.currentTarget;
