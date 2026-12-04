@@ -179,24 +179,35 @@ class SharedInference:
         logical = (
             self.settings.shared_embedding_model if embedding else self.settings.shared_vlm_model
         )
-        try:
-            response = self.client.get(
-                base.rstrip("/") + "/models", timeout=self.settings.readiness_timeout_seconds
-            )
-            response.raise_for_status()
-            model = next(row for row in response.json()["data"] if row["id"] == logical)
-            revision = (
-                "observed-api-"
-                + fingerprint({k: model.get(k) for k in ("id", "root", "parent", "max_model_len")})[
-                    :24
-                ]
-            )
-            setattr(self, attribute, revision)
-            self.probe_times[attribute] = time.monotonic()
-        except (httpx.HTTPError, ValueError, KeyError, StopIteration) as error:
-            raise DependencyUnavailable(
-                "Не удалось проверить логический shared model /models"
-            ) from error
+        processing = not embedding and not refresh
+        attempts = 1 + int(processing and self.settings.inference_retries > 0)
+        timeout = (
+            self.settings.inference_timeout_seconds
+            if processing
+            else self.settings.readiness_timeout_seconds
+        )
+        for attempt in range(attempts):
+            try:
+                response = self.client.get(base.rstrip("/") + "/models", timeout=timeout)
+                if response.status_code == 429 or response.status_code >= 500:
+                    raise httpx.TransportError("Временная недоступность /models")
+                response.raise_for_status()
+                model = next(row for row in response.json()["data"] if row["id"] == logical)
+                revision = (
+                    "observed-api-"
+                    + fingerprint(
+                        {k: model.get(k) for k in ("id", "root", "parent", "max_model_len")}
+                    )[:24]
+                )
+                setattr(self, attribute, revision)
+                self.probe_times[attribute] = time.monotonic()
+                return
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, StopIteration) as error:
+                if not isinstance(error, httpx.TransportError) or attempt + 1 == attempts:
+                    raise DependencyUnavailable(
+                        f"Не удалось проверить логическую модель {logical} через /models"
+                    ) from error
+                time.sleep(1)
 
     def answer(self, step: int, values: dict) -> dict:
         """Применяет один общий запасной запрос для распознавания и классификации."""
@@ -209,9 +220,10 @@ class SharedInference:
         prompt = self.render_prompt(step, values)
         attempts = []
         for _ in range(2):
+            discarded = []
             try:
                 raw, finish = self.completion(step, values, prompt)
-                answer = self.validate_answer(step, values, raw, finish)
+                answer = self.validate_answer(step, values, raw, finish, discarded=discarded)
             except InvalidModelOutput as error:
                 attempts.append(error.diagnostic())
                 if usage["vlm_retry_used"] or usage["vlm_requests"] >= 3 or self.mode == "mock":
@@ -244,6 +256,7 @@ class SharedInference:
                     "raw_response_text": raw,
                     "finish_reason": finish,
                     "attempts": attempts,
+                    "discarded_identifiers": discarded,
                     "mode": self.mode,
                 }
         raise AssertionError("Не достигнут результат валидации")
@@ -277,7 +290,15 @@ class SharedInference:
                 "Неверная структура ответа API", result, code="technical", step=step
             ) from error
 
-    def validate_answer(self, step: int, values: dict, raw: object, finish: str | None) -> dict:
+    def validate_answer(
+        self,
+        step: int,
+        values: dict,
+        raw: object,
+        finish: str | None,
+        *,
+        discarded: list[str] | None = None,
+    ) -> dict:
         """Проверяет JSON, схему, UUID, evidence и согласованность полей."""
 
         def invalid(code: str, message: str) -> InvalidModelOutput:
@@ -317,7 +338,8 @@ class SharedInference:
                 if claim is None:
                     continue
                 refs = set(claim["evidence_ids"])
-                used.update(refs)
+                if not refs <= allowed:
+                    raise invalid("evidence", "Недопустимые evidence IDs")
                 if claim["origin"] == "inferred" and refs:
                     raise invalid("evidence", "Предположение не должно ссылаться на исходный факт")
                 field = "seller_sku" if kind == "seller_code" else kind
@@ -328,7 +350,11 @@ class SharedInference:
                     ref in permitted and literal(claim["value"], sources.get(ref, ""))
                     for ref in refs
                 ):
-                    raise invalid("evidence", "Идентификатор отсутствует в указанном исходном поле")
+                    answer["identifiers"][kind] = None
+                    if discarded is not None:
+                        discarded.append(kind)
+                else:
+                    used.update(refs)
             for attribute in answer["attributes"]:
                 used.update(attribute["evidence_ids"])
             if answer["status"] == "recognized" and not used:

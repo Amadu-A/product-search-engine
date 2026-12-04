@@ -230,6 +230,9 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
 
     monkeypatch.setattr(service.classifier, "select", choose)
     monkeypatch.setattr(service.inference, "mock_answer", recognize)
+    monkeypatch.setattr(
+        service.supplier, "fetch", lambda _: {"status": "blocked", "reason": "HTTP 403"}
+    )
     source_path = input_file(
         tmp_path,
         [
@@ -238,7 +241,8 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
                 "price": "10",
                 "product_url": "https://example.org/catalog-item",
             },
-            {"name": "Кабель для повтора"},
+            {"name": "Кабель для повтора", "product_url": "http://example.org/cable"},
+            {"name": "Кабель у поставщика", "product_url": "https://example.org/cable"},
             {"name": "Лоток без ветки", "product_url": "javascript:alert(1)"},
             {"name": "Каталог коллекция кабелей"},
             {"name": "Каталог коллекция выключателей"},
@@ -277,12 +281,23 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
 
         retry = True
         page.locator("#reclassify-scope").select_option("review")
-        page.once("dialog", lambda dialog: dialog.accept())
+        prompts = []
+
+        def confirm_retry(dialog):
+            """Запоминает фактический текст подтверждения перед запуском."""
+            prompts.append(dialog.message)
+            dialog.accept()
+
+        page.once("dialog", confirm_retry)
         page.get_by_role("button", name="Распределить оставшиеся").click()
-        expect(page.locator("#notice")).to_contain_text("Поставлено на повторную классификацию: 1")
+        expect(page.locator("#notice")).to_contain_text("Поставлено на повторную классификацию: 2")
+        assert prompts == [
+            "Распределить повторно 2 позиций?\n"
+            "С чтением страницы поставщика — 1\nПо сохранённым данным — 1"
+        ]
         assert service.store.claim_job(job) == job
         service.process(job)
-        expect(page.locator("#auto-assigned-count")).to_have_text("1")
+        expect(page.locator("#auto-assigned-count")).to_have_text("2")
         expect(page.locator("#gap-count")).to_have_text("1")
         expect(page.locator("#not-product-count")).to_have_text("2")
 
@@ -300,7 +315,7 @@ def test_review_remaining_and_archive_over_http(browser_workspace, tmp_path, mon
         expect(page.locator("#not-product-count")).to_have_text("0")
         report = service.report(job)
         assert report["job"]["archived_not_product_count"] == 2
-        assert len(report["items"]) == 5 and report["statuses"]["not_product"] == 2
+        assert len(report["items"]) == 6 and report["statuses"]["not_product"] == 2
 
         page.get_by_role("link", name="Категории", exact=True).click()
         page.locator("#manage-category-search").fill("Контрольная категория")

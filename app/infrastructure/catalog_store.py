@@ -624,17 +624,17 @@ class CatalogSession:
         )
 
     def reclassification_items(
-        self, job_id, only_remaining: bool = False, scope=None
+        self, job_id, only_remaining: bool = False, scope=None, *, lock: bool = False
     ) -> list[dict]:
-        """Выбирает незакрытые решения и старые назначения без Product."""
+        """Выбирает позиции для повтора, пропуская занятые ручным редактированием."""
         items, decisions = (self.table(n) for n in ("ingest_job_items", "classification_decisions"))
         related = decisions.c.normalized_record_id == items.c.normalized_record_id
         manual = sa.exists().where(
             related, decisions.c.method == "manual", decisions.c.status == "approved"
         )
         proposed = sa.exists().where(related, decisions.c.status == "proposed")
+        technical = self.technical_errors(items)
         if scope:
-            technical = self.technical_errors(items)
             review = (items.c.status == "needs_review") & ~technical
             gap = (items.c.status == "taxonomy_gap") & ~technical
             eligible = (
@@ -661,12 +661,14 @@ class CatalogSession:
         retired = sa.exists().where(
             products.c.id == items.c.product_id, products.c.status == "retired"
         )
-        query = sa.select(items).where(
+        query = sa.select(items, technical.label("is_technical")).where(
             items.c.job_id == UUID(str(job_id)),
             items.c.normalized_record_id.is_not(None),
             ~retired,
             eligible,
         )
+        if lock:
+            query = query.with_for_update(of=items, skip_locked=True)
         return [dict(row) for row in self.connection.execute(query).mappings()]
 
     def supplier_review_ids(self, job_id, candidates: list[UUID], limit: int) -> set[UUID]:
@@ -712,34 +714,45 @@ class CatalogSession:
         ).mappings()
         return [dict(row) for row in rows]
 
-    def queue_reclassification(self, item: dict, *, enrich: bool = False) -> bool:
-        """Ставит в очередь лишь неизменившуюся позицию и инвалидирует старый UI preview."""
+    def queue_reclassification(self, items: list[dict], enrich: set[UUID]) -> set[UUID]:
+        """Пакетно ставит в очередь неизменившиеся позиции и инвалидирует старый UI preview."""
         table = self.table("ingest_job_items")
-        requested = {"reclassify_requested"}
-        if enrich:
-            requested.add("supplier_enrichment_requested")
-        result = self.connection.execute(
-            table.update()
-            .where(
-                table.c.id == item["id"],
-                table.c.processing_version == item["processing_version"],
-                table.c.status == item["status"],
-            )
-            .values(
-                status="pending",
-                issue_codes=sorted(
-                    (
-                        set(item["issue_codes"])
-                        - TECHNICAL_ISSUES
-                        - {"supplier_enrichment_requested"}
-                    )
-                    | requested
+        queued = set()
+        for offset in range(0, len(items), 500):
+            rows = []
+            for item in items[offset : offset + 500]:
+                issues = set(item["issue_codes"]) - TECHNICAL_ISSUES
+                issues.discard("supplier_enrichment_requested")
+                issues.add("reclassify_requested")
+                if item["id"] in enrich:
+                    issues.add("supplier_enrichment_requested")
+                rows.append(
+                    (item["id"], item["processing_version"], item["status"], sorted(issues))
+                )
+            changed = sa.values(
+                *(
+                    sa.column(key, table.c[key].type)
+                    for key in ("id", "processing_version", "status", "issue_codes")
                 ),
-                processing_version=item["processing_version"] + 1,
-                updated_at=datetime.now(UTC),
+                name="reclassification",
+            ).data(rows)
+            query = (
+                table.update()
+                .where(
+                    table.c.id == changed.c.id,
+                    table.c.processing_version == changed.c.processing_version,
+                    table.c.status == changed.c.status,
+                )
+                .values(
+                    status="pending",
+                    issue_codes=changed.c.issue_codes,
+                    processing_version=table.c.processing_version + 1,
+                    updated_at=sa.func.now(),
+                )
+                .returning(table.c.id)
             )
-        )
-        return result.rowcount == 1
+            queued.update(self.connection.scalars(query))
+        return queued
 
     def ksr_targets(self, job_id, version_id, apply=False) -> int:
         """Выбирает каждый активный распределённый Product единожды, сохраняя checkpoint."""

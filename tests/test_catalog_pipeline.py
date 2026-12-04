@@ -386,6 +386,48 @@ def test_unavailable_inference_raw_survives_and_resume(catalog, tmp_path, monkey
         assert len(unit.all("raw_records")) == len(unit.all("products")) == 1
 
 
+def test_bulk_reclassification_preserves_locked_row(catalog, tmp_path):
+    """Пакетная очередь PostgreSQL учитывает строки, занятые ручным изменением."""
+    job = run_import(catalog, input_file(tmp_path, [{"name": "Труба тестовая"}]))
+    with catalog.store.transaction() as unit:
+        first = unit.all("ingest_job_items", job_id=UUID(job))[0]
+        unit.update(
+            "ingest_job_items",
+            first["id"],
+            status="needs_review",
+            issue_codes=["inference_unavailable"],
+        )
+        template = {
+            key: first[key]
+            for key in ("job_id", "file_id", "raw_record_id", "normalized_record_id")
+        }
+        unit.add_items(
+            [
+                {
+                    **template,
+                    "id": uuid4(),
+                    "item_position": position,
+                    "row_number": position,
+                    "status": "error",
+                    "issue_codes": ["processing_error"],
+                }
+                for position in range(2, 503)
+            ]
+        )
+    assert catalog.reclassify(job, scope="technical")["eligible"] == 502
+    with catalog.store.transaction() as operator:
+        locked = operator.get("ingest_job_items", first["id"], lock=True)
+        queued = catalog.reclassify(job, apply=True, scope="technical")
+        assert queued["eligible"] == 501 and queued["queued"]
+        assert operator.get("ingest_job_items", first["id"]) == locked
+    summary = catalog.job(job)
+    assert summary["operation_total"] == 501 and summary["operation_processed"] == 0
+    with catalog.store.readonly() as unit:
+        rows = unit.all("ingest_job_items", job_id=UUID(job), status="pending")
+        assert len(rows) == 501
+        assert all(row["issue_codes"] == ["reclassify_requested"] for row in rows)
+
+
 def test_approved_mapping_precedes_vlm_selection(catalog, tmp_path, monkeypatch):
     """Только утверждённый source mapping назначает категорию без answer_2."""
     category = catalog.store.categories()[0]

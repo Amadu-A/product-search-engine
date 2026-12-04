@@ -371,9 +371,9 @@ def create_app(service=None) -> FastAPI:
         return service.ksr.search(q.strip())
 
     @app.post("/api/v1/import-jobs/{job_id}/reclassify", status_code=202)
-    def reclassify(job_id: UUID, scope: Literal["review", "gap", "technical", "all"] | None = None):
+    def reclassify(job_id: UUID, scope: Literal["review", "gap", "technical", "all"] = "all"):
         """Повторно распределяет выбранный набор обработанных строк."""
-        return service.reclassify(job_id, apply=True, only_remaining=scope is None, scope=scope)
+        return service.reclassify(job_id, apply=True, scope=scope)
 
     @app.get("/api/v1/import-jobs/{job_id}/ksr-backfill")
     def preview_ksr(job_id: UUID):

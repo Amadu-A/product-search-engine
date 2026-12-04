@@ -390,16 +390,14 @@ listen('#reclassify-button','click',async event => {
   try {
     const path = `/import-jobs/${jobId}/reclassify?scope=${$('#reclassify-scope').value}`;
     const preview = await api(path);
-    if (!preview.eligible) return notice(preview.supplier?.invalid_url ?
-      'Нет позиций с допустимой ссылкой для повторной классификации' :
-      'Нет позиций для повторной классификации');
-    const supplier = preview.supplier || {};
-    const supplierPreview = [
-      ['selected', 'К чтению страницы'], ['invalid_url', 'Недопустимый адрес'],
-      ['limit', 'В следующей порции'],
-      ['missing_url', 'Без ссылки'],
-    ].filter(([key]) => supplier[key]).map(([key, label]) => `${label} — ${supplier[key]}`);
-    if (!window.confirm([`Распределить повторно ${preview.eligible} позиций?`, ...supplierPreview].join('\n'))) return;
+    if (!preview.eligible) return notice('Нет позиций для повторной классификации');
+    const selected = preview.supplier?.selected || 0;
+    const previewLines = [`Распределить повторно ${preview.eligible} позиций?`];
+    if (selected) previewLines.push(`С чтением страницы поставщика — ${selected}`);
+    if (preview.eligible > selected) {
+      previewLines.push(`По сохранённым данным — ${preview.eligible - selected}`);
+    }
+    if (!window.confirm(previewLines.join('\n'))) return;
     const result = await api(path, {method:'POST'});
     if (jobId !== state.job) return;
     if (result.queued) await selectJob(jobId);

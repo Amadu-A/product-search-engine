@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from app import catalog_cli
 from app.application.supplier_enrichment import supplier_context
 from app.catalog_bootstrap import build_catalog
+from app.domain.catalog import DependencyUnavailable
 from app.infrastructure.supplier_pages import (
     SupplierPages,
     parse_page,
@@ -520,18 +521,20 @@ def test_supplier_failures_and_group_preserve_source_and_manual_decisions(
     client = TestClient(create_app(catalog))
     route = f"/api/v1/import-jobs/{job}/reclassify?scope=review"
     preview = client.get(route).json()
+    assert preview["eligible"] == 5
     assert preview["supplier"] == {
         "selected": 2,
         "limit": 1,
         "invalid_url": 1,
         "missing_url": 1,
     }
-    assert client.post(route).status_code == 202
+    response = client.post(route)
+    assert response.status_code == 202 and response.json()["eligible"] == 5
     monkeypatch.setattr(worker, "build_catalog", lambda settings: catalog)
     assert worker.run(catalog.settings, once=True)["status"] == "worker_once_completed"
     deferred = catalog.report(job)["items"][2]
     assert deferred["supplier"]["selection"] == "limit"
-    assert deferred["processing_version"] == before[2]["processing_version"]
+    assert deferred["processing_version"] == before[2]["processing_version"] + 1
     assert base + "group" not in seen
 
     catalog.settings.supplier_enrichment_limit = 3
@@ -544,12 +547,93 @@ def test_supplier_failures_and_group_preserve_source_and_manual_decisions(
     after = catalog.report(job)["items"]
     assert set(seen) == {base + "conflict", base + "blocked", base + "group"}
     assert after[0]["status"] == after[1]["status"] == after[2]["status"] == "needs_review"
-    assert "не согласуется" in after[0]["classification_reason"]
-    assert after[1]["classification_reason"] == "HTTP 403"
+    assert "не согласуется" in after[0]["supplier"]["reason"]
+    assert after[1]["supplier"]["reason"] == "HTTP 403"
     assert after[2]["product_id"] == before[2]["product_id"]
     assert after[2]["supplier"]["outcome"] == "source_product_preserved"
     assert after[3]["supplier"]["selection"] == "invalid_url"
     assert after[4]["supplier"] is None and after[4]["status"] == before[4]["status"]
+
+
+@pytest.mark.integration
+def test_retry_all_classifies_despite_supplier_budget_and_bad_address(
+    catalog, tmp_path, monkeypatch
+):
+    """Технические ошибки и пригодные строки распределяются при одном чтении страницы."""
+    base = "https://example.org/"
+    rows = [
+        {"name": "Труба архивная А", "product_url": base + "blocked"},
+        {"name": "Труба архивная Б", "product_url": "http://example.org/item"},
+        {"name": "Труба архивная В", "product_url": base + "technical", "price": "19.00"},
+        {"name": "Труба архивная Г", "product_url": base + "deferred"},
+        {"name": "QX45", "product_url": base + "unknown"},
+        {"name": "Каталог коллекция труб", "product_url": base + "listing"},
+    ]
+    catalog.index.sync()
+    catalog.settings.supplier_enrichment_limit = 1
+    target = next(str(row["id"]) for row in catalog.store.categories() if row["name"] == "Трубы")
+    original = catalog.inference.mock_answer
+    retry = False
+    observed = []
+
+    def reply(step, values):
+        """Моделирует восстанавливаемый сбой answer_1 и затем выбирает группу труб."""
+        if (
+            step == 1
+            and not retry
+            and values["evidence_bundle_json"]["normalized_fields"]["name"] == rows[2]["name"]
+        ):
+            raise DependencyUnavailable("Проверка модели временно недоступна")
+        answer = original(step, values)
+        if step == 2:
+            answer["decision"] = (
+                {"action": "assign_existing", "category_id": target}
+                if retry
+                else {"action": "needs_review", "cause": "uncertain", "suggested_id": None}
+            )
+        return answer
+
+    def fetch(url):
+        """Для обогащения доступна лишь одна страница, и она отвечает блокировкой."""
+        observed.append(url)
+        return {"status": "blocked", "reason": "HTTP 403"}
+
+    monkeypatch.setattr(catalog.inference, "mock_answer", reply)
+    monkeypatch.setattr(catalog.supplier, "fetch", fetch)
+    job = run_import(catalog, input_file(tmp_path, rows))
+    before = catalog.report(job)["items"]
+    with catalog.store.readonly() as unit:
+        prices_before = {row["id"]: row for row in unit.all("price_observations")}
+    retry = True
+    client = TestClient(create_app(catalog))
+    route = f"/api/v1/import-jobs/{job}/reclassify"
+    preview = client.get(route).json()
+    assert preview == {
+        "id": job,
+        "eligible": 5,
+        "queued": False,
+        "supplier": {"selected": 1, "invalid_url": 1, "limit": 2},
+    }
+    queued = client.post(route).json()
+    assert queued == {**preview, "queued": True}
+    assert catalog.job(job)["operation_processed"] == 0
+    assert catalog.store.claim_job(job) == job
+    catalog.process(job)
+    report = catalog.report(job)
+    assigned = report["items"][:4]
+    assert all(item["status"] == "assigned" and item["category_id"] == target for item in assigned)
+    assert len({item["product_id"] for item in assigned}) == 4
+    assert [item["raw_record_id"] for item in report["items"]] == [
+        item["raw_record_id"] for item in before
+    ]
+    with catalog.store.readonly() as unit:
+        assert {row["id"]: row for row in unit.all("price_observations")} == prices_before
+    assert report["job"]["operation_total"] == report["job"]["operation_processed"] == 5
+    assert report["items"][4]["status"] == "needs_review"
+    assert catalog.item_detail(before[4]["id"])["vlm_requests"] == 0
+    assert report["items"][5]["status"] == "not_product"
+    assert catalog.reclassify(job, scope="technical")["eligible"] == 0
+    assert observed == [base + "blocked"]
 
 
 @pytest.mark.integration

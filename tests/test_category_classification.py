@@ -88,6 +88,75 @@ def test_transport_and_json_share_one_retry(first_status):
     assert usage["vlm_requests"] == 3
 
 
+def test_vlm_model_probe_retries_with_processing_timeout(monkeypatch):
+    """Краткий сбой /models не расходует генерацию и не ослабляет readiness."""
+    settings = Settings(
+        inference_mode="live", inference_timeout_seconds=20, readiness_timeout_seconds=3
+    )
+    client = SharedInference(settings)
+    timeouts = []
+    values = {"answer_1_json": {}, "category_candidates_json": []}
+
+    def respond(request):
+        """Восстанавливает метаданные один раз, а строгая проверка видит следующий сбой."""
+        if request.url.path.endswith("/models"):
+            timeouts.append(request.extensions["timeout"]["read"])
+            if len(timeouts) != 2:
+                raise httpx.ReadTimeout("Синтетический сбой", request=request)
+            return httpx.Response(200, json={"data": [{"id": settings.shared_vlm_model}]})
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(client.mock_answer(2, values))}}]},
+        )
+
+    monkeypatch.setattr("app.infrastructure.inference.time.sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        client.client = transport
+        with client.budget() as usage:
+            assert client.answer(2, values)["model_revision"].startswith("observed-api-")
+        assert usage["vlm_requests"] == 1
+        with pytest.raises(DependencyUnavailable, match="не готов"):
+            client.check_availability()
+        with pytest.raises(DependencyUnavailable, match="/models"):
+            client.ensure_revision(refresh=True)
+    assert timeouts == [20, 20, 3, 3]
+
+
+@pytest.mark.integration
+def test_unconfirmed_model_mpn_does_not_block_group_assignment(catalog, tmp_path, monkeypatch):
+    """Сохраняет распознанный тип и raw ответа без выдуманного ключа Product."""
+    original = catalog.inference.mock_answer
+
+    def reply(step, values):
+        """Добавляет реквизит, отсутствующий в исходном наименовании."""
+        answer = original(step, values)
+        if step == 1:
+            answer["mpn_candidate"] = "FAKE999"
+            answer["identifiers"]["mpn"] = {
+                "value": "FAKE999",
+                "origin": "source",
+                "evidence_ids": ["raw_name"],
+            }
+        return answer
+
+    monkeypatch.setattr(catalog.inference, "mock_answer", reply)
+    job = run_import(catalog, input_file(tmp_path, [{"name": "Труба стальная", "brand": "Тест"}]))
+    item = catalog.report(job)["items"][0]
+    assert item["status"] == "assigned" and item["category_id"]
+    detail = catalog.item_detail(item["id"])
+    understanding = detail["understandings"][0]
+    assert understanding["answer_json"]["product_type"] == "Труба"
+    assert understanding["answer_json"]["identifiers"]["mpn"] is None
+    assert understanding["answer_json"]["mpn_candidate"] is None
+    assert json.loads(understanding["raw_response_text"])["mpn_candidate"] == "FAKE999"
+    assert detail["product"]["mpn"] is None and detail["vlm_requests"] == 2
+    with catalog.store.readonly() as unit:
+        events = unit.all(
+            "ingest_job_events", job_id=UUID(job), type="classification.identifiers_discarded"
+        )
+        assert events[0]["data"]["fields"] == ["mpn"]
+
+
 @pytest.mark.parametrize("case,code", [("json", "json"), ("schema", "schema"), ("id", "candidate")])
 def test_answer2_output_diagnostics(case, code):
     """Проверяет JSON, взаимоисключающие поля решений и UUID из контекста."""

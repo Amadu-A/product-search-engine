@@ -43,9 +43,9 @@ elif [[ $# -gt 0 && "$mode" != '--catalog-load' && "$mode" != '--supplier-load' 
     echo 'Используйте bash scripts/test.sh [--live|--classification-live|--ksr-live|--supplier-live|--source-groups-live|--catalog-load|--supplier-load|--identity-load]' >&2; exit 1
 fi
 test_network_overlay=''
-if [[ -n "${PRODUCT_SEARCH_TEST_SUBNET:-}" ]]; then
-    # Только для согласованного свободного диапазона на хосте с исчерпанным пулом Docker.
-    if [[ ! "$PRODUCT_SEARCH_TEST_SUBNET" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+configure_test_subnet() {
+    local subnet="$1"
+    if [[ ! "$subnet" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
         echo 'PRODUCT_SEARCH_TEST_SUBNET должен содержать свободную подсеть IPv4 в формате CIDR' >&2
         exit 1
     fi
@@ -55,9 +55,31 @@ networks:
   test:
     ipam:
       config:
-        - subnet: "$PRODUCT_SEARCH_TEST_SUBNET"
+        - subnet: "$subnet"
 YAML
     dc+=(-f "$test_network_overlay")
+}
+check_test_subnet() {
+    python3 - "$1" <<'PY'
+import ipaddress
+import json
+import subprocess
+import sys
+
+subnet = ipaddress.ip_network(sys.argv[1])
+network_ids = subprocess.check_output(["docker", "network", "ls", "-q"], text=True).split()
+docker_networks = json.loads(subprocess.check_output(["docker", "network", "inspect", *network_ids]))
+routes = json.loads(subprocess.check_output(["ip", "-j", "-4", "route", "show", "table", "all"]))
+addresses = [entry["Subnet"] for item in docker_networks for entry in item["IPAM"]["Config"] or []]
+addresses += [entry["dst"] for entry in routes if entry.get("dst") not in (None, "default")]
+for address in addresses:
+    network = ipaddress.ip_network(address, strict=False)
+    if network.version == 4 and subnet.overlaps(network):
+        sys.exit(f"Тестовая подсеть {subnet} пересекается с {network}")
+PY
+}
+if [[ -n "${PRODUCT_SEARCH_TEST_SUBNET:-}" ]]; then
+    configure_test_subnet "$PRODUCT_SEARCH_TEST_SUBNET"
 fi
 cleanup() {
     # Удаляются только временные контейнеры этого test project; volumes не используются.
@@ -69,7 +91,22 @@ cleanup() {
 trap cleanup EXIT
 "${dc[@]}" config --quiet
 "${dc[@]}" build tests
-"${dc[@]}" up -d --wait --wait-timeout 120 test-postgres test-qdrant
+test_start_log="$(mktemp .tmp/logs/test-start-XXXXXXXX.log)"
+test_services=(up -d --wait --wait-timeout 120 test-postgres test-qdrant)
+if ! "${dc[@]}" --progress plain "${test_services[@]}" 2>&1 | tee "$test_start_log"; then
+    if [[ -n "${PRODUCT_SEARCH_TEST_SUBNET:-}" ]] ||
+        ! grep -Fq 'all predefined address pools have been fully subnetted' "$test_start_log"; then
+        exit 1
+    fi
+    fallback_subnet=172.16.237.0/28
+    if ! check_test_subnet "$fallback_subnet"; then
+        echo 'Укажите свободную тестовую подсеть хоста в PRODUCT_SEARCH_TEST_SUBNET.' >&2
+        exit 1
+    fi
+    printf 'Стандартный пул Docker исчерпан. Тестовая сеть: %s\n' "$fallback_subnet"
+    configure_test_subnet "$fallback_subnet"
+    "${dc[@]}" "${test_services[@]}"
+fi
 "${dc[@]}" run --rm --no-deps tests -m ruff check app tests migrations
 "${dc[@]}" run --rm --no-deps tests -m ruff format --check app tests migrations
 if [[ "$mode" == '--classification-live' ]]; then
