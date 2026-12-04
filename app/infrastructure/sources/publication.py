@@ -8,14 +8,6 @@ from uuid import uuid4
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 
-from app.domain.catalog import normalized_key
-from app.domain.product_identity import (
-    accumulate_profile,
-    claim_value,
-    identity_conflicts,
-    identity_profile,
-    text_key,
-)
 from app.infrastructure.catalog_store import IDENTITY_LIMIT
 
 
@@ -46,6 +38,10 @@ class PublicationStore:
                 rows.c.normalized_id,
                 norm.c.raw_record_id,
                 norm.c.attributes["fields"].label("fields"),
+                sa.func.coalesce(
+                    sa.func.supplier_article_key(norm.c.attributes["fields"]["article"].astext),
+                    sa.func.supplier_article_key(norm.c.attributes["fields"]["mpn"].astext),
+                ).label("article_key"),
             )
             .join(norm, norm.c.id == rows.c.normalized_id)
             .where(rows.c.snapshot_id == snapshot, rows.c.is_primary, rows.c.ens_number > after)
@@ -84,7 +80,14 @@ class PublicationStore:
         """Читает предложения и факты последнего принятого размещения."""
         offers, norm = (unit.table(name) for name in ("offers", "normalized_records"))
         query = (
-            sa.select(offers, norm.c.attributes["fields"].label("previous_fields"))
+            sa.select(
+                offers,
+                norm.c.attributes["fields"].label("previous_fields"),
+                sa.func.coalesce(
+                    sa.func.supplier_article_key(offers.c.supplier_article),
+                    sa.func.supplier_article_key(norm.c.attributes["fields"]["mpn"].astext),
+                ).label("article_key"),
+            )
             .outerjoin(norm, norm.c.id == offers.c.supplier_normalized_id)
             .where(offers.c.source_id == source_id, offers.c.source_offer_key.in_(keys))
         )
@@ -119,76 +122,83 @@ class PublicationStore:
             candidates[key].append(fields)
         return candidates
 
-    def identity_candidates(
-        self, unit, keys: list[str], identifiers: set[str]
-    ) -> tuple[dict, dict]:
-        """Блокирует те же ключи, что АИТИМ, затем читает ограниченные индексные выборки."""
-        unit.lock_identity_keys(keys)
-        products = unit.table("products")
-        key_rows = (
-            unit.connection.execute(
-                sa.text("""SELECT scope.key, found.product_id
-                FROM unnest(CAST(:keys AS text[])) AS scope(key)
-                CROSS JOIN LATERAL (
-                    SELECT k.product_id FROM product_identity_keys k
-                    JOIN products p ON p.id=k.product_id AND p.status <> 'retired'
-                    WHERE k.identity_key=scope.key ORDER BY k.product_id LIMIT :limit
-                ) AS found"""),
-                {"keys": keys, "limit": IDENTITY_LIMIT + 1},
-            ).all()
-            if keys
-            else []
-        )
-        confirmed_rows = (
-            unit.connection.execute(
-                sa.text("""SELECT scope.code, found.*
-                FROM unnest(CAST(:codes AS text[])) scope(code)
-                CROSS JOIN LATERAL (
-                    SELECT i.product_id, i.raw_value, i.issuer FROM product_identifiers i
-                    JOIN products p ON p.id=i.product_id AND p.status='identified'
-                    WHERE i.identifier_type='MPN' AND i.normalized_value=scope.code
-                    AND i.status='confirmed' AND i.issuer IS NOT NULL
-                    ORDER BY i.product_id LIMIT :limit
-                ) found"""),
-                {"codes": sorted(identifiers), "limit": IDENTITY_LIMIT + 1},
-            ).all()
-            if identifiers
-            else []
-        )
-        ids = {row.product_id for row in [*key_rows, *confirmed_rows]}
-        cards = {}
-        for row in (
-            unit.connection.execute(
-                sa.select(products).where(products.c.id.in_(ids), products.c.status != "retired")
-            ).mappings()
-            if ids
-            else ()
-        ):
-            product = dict(row)
-            cards[product["id"]] = product, unit.product_profile(product)
-        by_key, by_code = defaultdict(dict), defaultdict(dict)
-        for key, pid in key_rows:
-            if pid in cards:
-                by_key[key][pid] = cards[pid]
-        for code, pid, value, issuer in confirmed_rows:
-            if pid not in cards:
-                continue
-            product, profile = cards[pid]
-            role = (
-                "manufacturer"
-                if claim_value(profile, "manufacturer") and not (claim_value(profile, "brand"))
-                else "brand"
+    def article_products(self, unit, keys: set[str]) -> dict[str, set]:
+        """Ищет по выражениям индексов после общей блокировки артикулов поставщиков."""
+        found = defaultdict(set)
+        if not keys:
+            return found
+        unit.lock_identity_keys(["supplier-article:" + key for key in keys])
+        query = sa.text("""SELECT key, matches.product_id FROM (
+            SELECT supplier_article_key(supplier_article) AS key, product_id FROM offers
+            WHERE status <> 'retired' AND supplier_article IS NOT NULL
+              AND NOT supplier_separate AND supplier_article_key(supplier_article) = ANY(:keys)
+            UNION
+            SELECT supplier_article_key(mpn), id FROM products
+            WHERE status <> 'retired' AND mpn IS NOT NULL AND supplier_article_key(mpn) = ANY(:keys)
+            UNION
+            SELECT supplier_article_key(raw_value), product_id FROM product_identifiers
+            WHERE identifier_type='MPN' AND status='confirmed'
+              AND supplier_article_key(raw_value) = ANY(:keys)
+        ) matches JOIN products p ON p.id=matches.product_id
+        WHERE p.status <> 'retired' AND NOT (p.attributes ? 'supplier_manual_split')""")
+        for key, product_id in unit.connection.execute(query, {"keys": sorted(keys)}):
+            found[key].add(product_id)
+        return found
+
+    def linked_articles(self, unit, product_ids: set) -> dict:
+        """Проверяет разные артикулы существующих предложений одной карточки."""
+        result = defaultdict(set)
+        if not product_ids:
+            return result
+        offers = unit.table("offers")
+        key = sa.func.supplier_article_key(offers.c.supplier_article)
+        query = (
+            sa.select(offers.c.product_id, key)
+            .distinct()
+            .where(
+                offers.c.product_id.in_(product_ids),
+                offers.c.status != "retired",
+                ~offers.c.supplier_separate,
+                offers.c.supplier_article.is_not(None),
+                key.is_not(None),
             )
-            proven_issuer = claim_value(profile, role)
-            # issuer может быть нормализованным ключом, а название содержать пробелы.
-            if proven_issuer and normalized_key(proven_issuer) != issuer:
-                continue
-            anchor = identity_profile(
-                {"name": product["canonical_name"], role: proven_issuer or issuer, "mpn": value}
+        )
+        for product_id, article in unit.connection.execute(query):
+            result[product_id].add(article)
+        return result
+
+    def publication_summary(self, unit, snapshot_id, source_id) -> dict:
+        """Считает конечную витрину и группы артикулов по принятому снимку."""
+        row = (
+            unit.connection.execute(
+                sa.text("""WITH positions AS MATERIALIZED (
+            SELECT o.id, p.id AS product_id, p.category_id,
+                COALESCE(supplier_article_key(o.supplier_article),
+                         supplier_article_key(n.attributes->'fields'->>'mpn')) AS article
+            FROM source_catalog_rows r LEFT JOIN offers o
+              ON o.source_id=:source_id AND o.source_offer_key=r.ens_number AND o.status='active'
+            LEFT JOIN products p ON p.id=o.product_id AND p.status <> 'retired'
+            JOIN normalized_records n ON n.id=r.normalized_id
+            WHERE r.snapshot_id=:snapshot_id AND r.is_primary
+        ), articles AS (
+            SELECT article, COUNT(*) AS positions FROM positions
+            WHERE article IS NOT NULL AND product_id IS NOT NULL
+            GROUP BY article, product_id HAVING COUNT(*) > 1
+        )
+        SELECT COUNT(*) AS unique_positions, COUNT(id) AS active_offers,
+            COUNT(DISTINCT product_id) AS unique_products,
+            COUNT(category_id) AS positions_with_category,
+            COUNT(*) FILTER (WHERE category_id IS NULL) AS unallocated,
+            COUNT(DISTINCT product_id) FILTER (WHERE article IS NULL) AS without_article,
+            (SELECT COUNT(DISTINCT article) FROM articles) AS article_groups,
+            (SELECT COALESCE(SUM(positions),0)::bigint FROM articles) AS article_grouped_positions
+        FROM positions"""),
+                {"snapshot_id": snapshot_id, "source_id": source_id},
             )
-            if not identity_conflicts(profile, anchor) and text_key(value):
-                by_code[code][pid] = product, accumulate_profile(profile, anchor)
-        return by_key, by_code
+            .mappings()
+            .one()
+        )
+        return dict(row)
 
     def products(self, unit, ids) -> dict:
         """Защищает карточки от параллельного удаления и назначения категории."""
@@ -234,7 +244,7 @@ class PublicationStore:
             return
         table = unit.table("offers")
         statement = insert(table).values(rows)
-        immutable = {"id", "product_id", "source_id", "source_offer_key"}
+        immutable = {"id", "source_id", "source_offer_key"}
         unit.connection.execute(
             statement.on_conflict_do_update(
                 index_elements=[table.c.source_id, table.c.source_offer_key],
@@ -368,7 +378,7 @@ class PublicationStore:
             .where(
                 table.c.source_id == source_id,
                 table.c.external_category_key > after,
-                table.c.status.in_(("ambiguous", "candidate")),
+                table.c.status == "approved",
             )
             .order_by(table.c.external_category_key)
             .limit(limit)

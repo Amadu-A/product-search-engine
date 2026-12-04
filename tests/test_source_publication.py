@@ -1,7 +1,6 @@
 # tests/test_source_publication.py
 """Проверки публикации, цен и восстановления в существующем каталоге."""
 
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -14,7 +13,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from playwright.sync_api import expect, sync_playwright
 
-from app.application.source_groups import Group, SourceGroups, category_names
+from app.application.source_groups import SourceGroups, category_names
 from app.application.source_import import SourceCanceled
 from app.application.source_publication import SourcePublication
 from app.catalog_bootstrap import build_catalog
@@ -22,13 +21,12 @@ from app.domain.catalog import ConflictError
 from app.domain.product_identity import identity_profile
 from app.domain.source_publication import group_signature, group_terms, group_words, next_source_run
 from app.presentation.api import create_app
-from app.settings import Settings
 from tests.test_catalog_browser import browser_workspace as browser_workspace
 from tests.test_catalog_pipeline import catalog as catalog
 from tests.test_santech_source import fake_download, process_next
 
 
-def price_book(path, date, products, *, mpn=False):
+def price_book(path, date, products, *, mpn=False, group="Цемент"):
     """Создаёт синтетическую выгрузку с измеримыми изменениями между версиями."""
     book = Workbook()
     sheet = book.active
@@ -47,7 +45,7 @@ def price_book(path, date, products, *, mpn=False):
     )
     sheet.append(["Товарное направление - Стройматериалы"])
     sheet.append(["Товарная категория - Смеси"])
-    sheet.append(["Цемент"])
+    sheet.append([group])
     for row in products:
         sheet.append(row)
     book.save(path)
@@ -379,7 +377,7 @@ def test_disappearance_restoration_and_incomplete_update(catalog, tmp_path, monk
 
 
 @pytest.mark.integration
-def test_parallel_publication_reuses_confirmed_issuer_mpn(catalog, tmp_path):
+def test_parallel_publication_reuses_article_across_brands(catalog, tmp_path):
     """Два источника пишут разные предложения одной карточки под общими identity locks."""
     service = catalog.source_import
     service.root = tmp_path / "accepted"
@@ -394,8 +392,11 @@ def test_parallel_publication_reuses_confirmed_issuer_mpn(catalog, tmp_path):
             "enabled": True,
         }
     )
-    path = price_book(tmp_path / "price.xlsx", "20.11.2026", regular_rows()[:1], mpn=True)
-    for sid in (source_id, second["id"]):
+    for index, sid in enumerate((source_id, second["id"])):
+        rows = regular_rows()[:1]
+        if index:
+            rows[0][2:5] = [" mix-001 ", "Вяжущее строительное", "Другой бренд"]
+        path = price_book(tmp_path / "price.xlsx", "20.11.2026", rows)
         with path.open("rb") as stream:
             process_next(catalog, service.submit(sid, "import", stream=stream, filename=path.name))
     jobs = [service.submit(sid, "publish") for sid in (source_id, second["id"])]
@@ -407,7 +408,104 @@ def test_parallel_publication_reuses_confirmed_issuer_mpn(catalog, tmp_path):
     with catalog.store.readonly() as unit:
         assert len(unit.all("products")) == 1
         assert len(unit.all("offers")) == 2
-        assert len(unit.all("product_identifiers", status="confirmed")) == 1
+        assert not unit.all("product_identifiers", status="confirmed")
+
+
+@pytest.mark.integration
+def test_republication_merges_legacy_cards_preserves_prices_and_manual_split(
+    catalog, tmp_path, monkeypatch
+):
+    """Применяет новую политику к принятому снимку и сохраняет отдельные предложения."""
+    service = catalog.source_import
+    service.root = tmp_path / "accepted"
+    source_id = service.source_id("santech")
+    rows = [
+        ["100", "110", " 01-X ", "Деталь промышленная", "Альфа", "10", None, "шт."],
+        ["200", "220", "01-x", "Деталь другого бренда", "Бета", "12", None, "шт."],
+        ["300", "330", "01X", "Деталь промышленная", "Альфа", "14", None, "шт."],
+        ["400", "440", "б/а", "Деталь промышленная", None, "16", None, "шт."],
+        ["500", "550", "N/A", "Деталь промышленная", None, "18", None, "шт."],
+    ]
+
+    def forbidden(*_args, **_kwargs):
+        """Группы и карточки поставщика проходят без запросов к моделям."""
+        pytest.fail("Вызван inference поставщика")
+
+    monkeypatch.setattr(catalog.inference, "answer", forbidden)
+    monkeypatch.setattr(catalog.inference, "embed", forbidden)
+    monkeypatch.setattr(catalog.index, "candidates", forbidden)
+    catalog.settings.taxonomy_auto_branch_enabled = False
+    path = price_book(tmp_path / "price.xlsx", "20.11.2026", rows, group="Опоры роликовые")
+    accepted = process_next(catalog, service.submit_local("santech", path))
+    snapshot = UUID(accepted["run"]["counters"]["snapshot_id"])
+    analyzed = process_next(catalog, service.submit(source_id, "analyze"))["run"]["counters"]
+    assert analyzed["group_plan"]["new_categories"] == 3
+    assert analyzed["group_plan"]["vlm_requests"] == 0
+    first = process_next(catalog, service.submit(source_id, "publish"))["run"]["counters"]
+    assert first["publication"]["published"] == 5
+    assert first["publication"]["unique_products"] == 4
+    assert first["publication"]["without_article"] == 2
+    with catalog.store.transaction() as unit:
+        offers = {o["source_offer_key"]: o for o in unit.all("offers", source_id=source_id)}
+        survivor = offers["100"]["product_id"]
+        assert survivor == offers["200"]["product_id"]
+        assert len({offers[ens]["product_id"] for ens in ("100", "300", "400", "500")}) == 4
+        prices = {p["id"]: p for p in unit.all("price_observations")}
+        duplicate = unit.add("products", canonical_name="Ранее опубликованная карточка")
+        unit.update("offers", offers["200"]["id"], product_id=duplicate["id"])
+        unit.update("sources", source_id, publication_summary={})
+        unit.connection.execute(
+            unit.table("source_publication_issues")
+            .insert()
+            .values(
+                snapshot_id=snapshot,
+                ens_number="200",
+                status="review",
+                evidence={"reason": "Прежнее правило"},
+            )
+        )
+    repaired = process_next(catalog, service.submit(source_id, "publish"))["run"]["counters"]
+    assert repaired["publication"]["merged_products"] == 1
+    assert repaired["publication"]["unallocated"] == 0
+    with catalog.store.readonly() as unit:
+        assert {p["id"]: p for p in unit.all("price_observations")} == prices
+        assert unit.get("offers", offers["200"]["id"])["product_id"] == survivor
+        assert not unit.all("source_publication_issues", snapshot_id=snapshot)
+    client = TestClient(create_app(catalog))
+    response = client.post(f"/api/v1/supplier-offers/{offers['200']['id']}/separate")
+    assert response.status_code == 200
+    separated_id = UUID(response.json()["product_id"])
+    assert separated_id != survivor
+    repeated = process_next(catalog, service.submit(source_id, "publish"))["run"]["counters"]
+    assert not repeated["publication"].get("new_products")
+    assert not repeated["publication"].get("price_events")
+    with catalog.store.readonly() as unit:
+        assert unit.get("offers", offers["200"]["id"])["product_id"] == separated_id
+
+
+@pytest.mark.integration
+def test_added_article_reuses_product_without_changing_price_history(catalog, tmp_path):
+    """Появление артикула у известного ЕНС переносит его предложение на общую карточку."""
+    service = catalog.source_import
+    service.root = tmp_path / "accepted"
+    source_id = service.source_id("santech")
+    rows = regular_rows()
+    rows[1][2] = "N/A"
+    path = price_book(tmp_path / "price.xlsx", "20.11.2026", rows)
+    process_next(catalog, service.submit_local("santech", path))
+    process_next(catalog, service.submit(source_id, "publish"))
+    with catalog.store.readonly() as unit:
+        before = {row["id"]: row for row in unit.all("price_observations")}
+        offers = {row["source_offer_key"]: row for row in unit.all("offers")}
+        assert offers["100"]["product_id"] != offers["200"]["product_id"]
+    rows[1][2] = rows[0][2]
+    price_book(path, "21.11.2026", rows)
+    process_next(catalog, service.submit_local("santech", path))
+    report = process_next(catalog, service.submit(source_id, "publish"))["run"]["counters"]
+    assert report["publication"]["published"] == 2
+    with catalog.store.readonly() as unit:
+        assert unit.get("offers", offers["200"]["id"])["product_id"] == offers["100"]["product_id"]
+        assert {row["id"]: row for row in unit.all("price_observations")} == before
 
 
 @pytest.mark.integration
@@ -456,7 +554,10 @@ def test_publication_browser_actions(browser_workspace, tmp_path):
     """Проверяет расписание, доступность кнопок, F5 и карточку через HTTP."""
     service, address = browser_workspace
     service.source_import.root = tmp_path / "accepted"
-    path = price_book(tmp_path / "price.xlsx", "20.11.2026", regular_rows())
+    products = regular_rows()
+    products[0][3] = "Опора роликовая усиленная"
+    products[1][3] = "Опора роликовая стендовая"
+    path = price_book(tmp_path / "price.xlsx", "20.11.2026", products, group="Опоры роликовые")
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(args=["--no-sandbox"])
         page = browser.new_page(viewport={"width": 1024, "height": 780})
@@ -488,66 +589,28 @@ def test_publication_browser_actions(browser_workspace, tmp_path):
         service.process(identifier)
         page.reload()
         expect(page.locator("#source-progress-label")).to_contain_text("Публикация завершена")
-        expect(page.locator("#source-stats")).to_contain_text("Новых предложений")
-        expect(page.locator("#source-result-meta")).to_contain_text("Из принятого снимка")
+        expect(page.locator("#source-prices")).to_contain_text("Создано предложений")
+        expect(page.locator("#source-publication-result")).to_contain_text("Все 2 позиций")
+        assert not page.locator("#source-technical").evaluate("(node) => node.open")
+        publish.focus()
+        expect(page.locator("#help-publish")).to_be_visible()
+        expect(publish).to_have_accessible_description(
+            "Применяет последний принятый прайс. "
+            "Распределяет товары, объединяет по артикулам, сохраняет предложения и цены из снимка."
+        )
         Path(".tmp/browser").mkdir(parents=True, exist_ok=True)
         page.screenshot(path=".tmp/browser/stage05-update.png", full_page=True)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.goto(address + "/")
-        page.get_by_role("button", name="Цемент Вектор MIX-001").click()
+        page.get_by_role("button", name="Опора роликовая усиленная").click()
         expect(page.locator("#catalog-offers")).to_contain_text("ЕНС 100")
         expect(page.locator("#catalog-offers")).to_contain_text("с НДС")
         expect(page.locator("#catalog-offers")).to_contain_text("без НДС")
         page.screenshot(path=".tmp/browser/stage05-product.png", full_page=True)
+        page.goto(address + "/admin/categories")
+        page.locator("#manage-category-auto").check()
+        expect(page.get_by_role("row", name="Опоры роликовые", exact=False)).to_contain_text(
+            "Каталог поставщика"
+        )
         assert not errors
         browser.close()
-
-
-@pytest.mark.integration
-def test_supplier_groups_live(catalog):
-    """Проверяет реальный запрос answer_2 и индекс 4096-мерной модели на малой выборке."""
-    if not Settings().live_smoke_enabled:
-        pytest.skip("Используйте bash scripts/test.sh --source-groups-live")
-    settings = Settings(inference_mode="live", qdrant_collection_alias=catalog.index.alias)
-    service = build_catalog(settings, catalog.store.engine)
-    parent = next(row for row in service.store.categories() if row["name"] == "Инженерные системы")
-    for name in ("Анемостаты", "Вентиляционные клапаны", "Погружные насосы"):
-        service.create_category(
-            {"name": name, "parent_id": str(parent["id"]), "reason": "Фикстура групп"},
-            "test",
-            name,
-        )
-    index = service.index.sync()
-    assert index["status"] == "ready" and index["embedded"] > 0
-    assert not index["embedding_model_revision"].startswith("mock")
-    groups = [
-        Group(
-            "анемостат вентиляционный",
-            ["Вентиляция", "Распределение воздуха"],
-            True,
-            count=2,
-            examples=["Анемостат DLVR ERA", "Анемостат DSV ERA"],
-        ),
-        Group(
-            "насос погружной",
-            ["Водоснабжение", "Насосное оборудование"],
-            True,
-            count=1,
-            examples=["Насос погружной колодезный"],
-        ),
-        Group(
-            "клапан обратный вентиляционный",
-            ["Вентиляция", "Клапаны"],
-            True,
-            count=1,
-            examples=["Клапан вентиляционный для воздуховода"],
-        ),
-    ]
-    stats = Counter()
-    for group in groups:
-        result = service.source_import.publication.groups.analyze(group, stats)
-        assert not result["inference"]["technical_failure"], result
-        assert result["inference"]["candidates"], result
-        print(group.title, result["suggested_id"], result["inference"]["reason"], flush=True)
-    assert stats["vlm_requests"] == stats["search_calls"] == len(groups)
-    print(dict(stats), index["embedding_model_revision"], index["embedded"], flush=True)

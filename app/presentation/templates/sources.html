@@ -7,8 +7,8 @@
 <p class="muted">Источники номенклатуры, цен и наличия.</p>
 {% else %}
 <p class="status-message status-message--warning" id="planned-status">
-  Скачивание и разбор сохраняют снимок. Публикация применяет его к каталогу, а полное обновление
-  получает прайс и применяет проверенные изменения.
+  Для обычного обновления используйте «Обновить всё». Для обработки сохранённого прайса выберите
+  «Опубликовать каталог». Остальные действия предназначены для отдельных этапов.
 </p>
 {% endif %}
 <p class="notice" id="notice" role="status" aria-live="polite"></p>
@@ -21,14 +21,35 @@
   {% else %}
   <div class="toolbar">
     <label>Источник <select id="source-select" disabled><option value="">Выберите источник</option></select></label>
-    <button type="button" class="button--primary" id="source-start" disabled>Скачать и разобрать</button>
-    <button type="button" id="source-analyze" disabled>Сопоставить группы</button>
-    <button type="button" id="source-publish" disabled>Опубликовать каталог</button>
-    <button type="button" id="source-refresh" disabled>Обновить всё</button>
-    <button type="button" id="source-upload" disabled>Загрузить прайс вручную</button>
+    <span class="source-action">
+      <button type="button" id="source-start" aria-describedby="help-start" disabled>Скачать и разобрать</button>
+      <span class="source-tooltip" id="help-start">Скачивает актуальный прайс, проверяет и сохраняет снимок. Основной каталог и цены остаются прежними.</span>
+    </span>
+    <span class="source-action">
+      <button type="button" id="source-analyze" aria-describedby="help-analyze" disabled>Сопоставить группы</button>
+      <span class="source-tooltip" id="help-analyze">Распределяет группы по категориям и создаёт недостающие. Товары и предложения публикуются отдельной операцией.</span>
+    </span>
+    <span class="source-action">
+      <button type="button" id="source-publish" aria-describedby="help-publish" disabled>Опубликовать каталог</button>
+      <span class="source-tooltip" id="help-publish">Применяет последний принятый прайс. Распределяет товары, объединяет по артикулам, сохраняет предложения и цены из снимка.</span>
+    </span>
+    <span class="source-action">
+      <button type="button" class="button--primary" id="source-refresh" aria-describedby="help-refresh" disabled>Обновить всё</button>
+      <span class="source-tooltip" id="help-refresh">Скачивает прайс, сравнивает его с предыдущим, распределяет группы и товары, объединяет по артикулам и обновляет цены.</span>
+    </span>
+    <span class="source-action">
+      <button type="button" id="source-upload" aria-describedby="help-upload" disabled>Загрузить прайс вручную</button>
+      <span class="source-tooltip" id="help-upload">Проверяет выбранный Excel и сохраняет принятый снимок. Для применения нажмите «Опубликовать каталог».</span>
+    </span>
     <input type="file" id="source-input" accept=".xlsx" aria-label="Файл прайса Excel" hidden>
-    <button type="button" id="source-stop" disabled>Остановить</button>
-    <button type="button" id="source-resume" disabled>Продолжить</button>
+    <span class="source-action">
+      <button type="button" id="source-stop" aria-describedby="help-stop" disabled>Остановить</button>
+      <span class="source-tooltip" id="help-stop">Запрашивает остановку в безопасной точке. Сохранённые результаты остаются в базе.</span>
+    </span>
+    <span class="source-action">
+      <button type="button" id="source-resume" aria-describedby="help-resume" disabled>Продолжить</button>
+      <span class="source-tooltip" id="help-resume">Запускает прерванное задание с сохранённой контрольной точки.</span>
+    </span>
   </div>
   {% endif %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="Список источников">
@@ -54,31 +75,39 @@
 <section class="panel record-panel" id="source-details" hidden>
   <div class="section-heading">
     <h2>Результаты обновления</h2>
-    <p class="muted" id="source-file"></p>
   </div>
   <p id="source-progress-label"></p>
   <progress id="source-progress" max="4" value="0" aria-labelledby="source-progress-label"></progress>
-  <dl id="source-result-meta" class="planned__grid"></dl>
   <section id="source-confirmation" class="status-message status-message--warning" hidden>
     <h3>Проверка полноты</h3>
     <ul id="source-comparison"></ul>
-    <button type="button" id="source-confirm">Принять проверенный прайс</button>
-    <button type="button" id="source-discard">Отклонить</button>
+    <button type="button" id="source-confirm" title="Применить прайс после проверки полноты">Принять проверенный прайс</button>
+    <button type="button" id="source-discard" title="Сохранить прежний принятый прайс">Отклонить</button>
   </section>
-  <dl class="source-stats" id="source-stats"></dl>
-  <div class="section-heading">
-    <h3>События</h3><a id="source-report" href="#" hidden>Отчёт JSON</a>
+  <p id="source-publication-result" role="status"></p>
+  <div class="source-report-grid" id="source-publication" hidden>
+    <section><h3>Товары и объединение</h3><dl id="source-goods"></dl></section>
+    <section><h3>Категории</h3><dl id="source-categories"></dl></section>
+    <section><h3>Предложения и цены</h3><dl id="source-prices"></dl></section>
   </div>
-  <ol class="source-events" id="source-events"></ol>
+  <p><a id="source-report" href="#" hidden>Отчёт JSON</a></p>
+  <details id="source-technical">
+    <summary>Технические подробности</summary>
+    <p class="muted" id="source-file"></p>
+    <dl id="source-result-meta" class="planned__grid"></dl>
+    <dl class="source-stats" id="source-stats"></dl>
+    <h3>События</h3>
+    <ol class="source-events" id="source-events"></ol>
+  </details>
   <details id="source-plan">
-    <summary>Спорные группы и предложения категорий</summary>
+    <summary>Соответствия групп поставщика</summary>
     <ol class="source-events" id="source-group-items"></ol>
-    <button type="button" id="source-group-next" hidden>Следующая страница</button>
+    <button type="button" id="source-group-next" title="Показать следующие соответствия" hidden>Следующая страница</button>
   </details>
   <details id="source-issues" hidden>
     <summary>Позиции, требующие проверки</summary>
     <ol class="source-events" id="source-issue-items"></ol>
-    <button type="button" id="source-issue-next" hidden>Следующая страница</button>
+    <button type="button" id="source-issue-next" title="Показать следующие ошибки" hidden>Следующая страница</button>
   </details>
 </section>
 {% endif %}

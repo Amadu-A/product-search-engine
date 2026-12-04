@@ -14,6 +14,12 @@ PLURAL_ENDING = re.compile(
 )
 COMMERCIAL = {"акция", "остаток", "остатки", "распродажа", "скидка", "спецпредложение", "уценка"}
 PRICE_FIELDS = {"price_with_vat", "price_without_vat", "price_flags", "currency", "unit"}
+SUPPLIER_POLICY = 1
+
+
+def source_group_key(path: list[str]) -> str:
+    """Адресует исходную группу независимо от названий, реквизитов и цен товаров."""
+    return fingerprint(path)
 
 
 def next_source_run(source: dict, after: datetime) -> datetime | None:

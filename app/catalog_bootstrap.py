@@ -28,7 +28,7 @@ def build_catalog(settings: Settings | None = None, engine=None) -> CatalogImpor
     queue = JobQueue(settings)
     http = SupplierPages(settings)
     publications = PublicationStore()
-    groups = SourceGroups(store, publications, index, inference, settings)
+    groups = SourceGroups(store, publications, settings)
     return CatalogImport(
         store,
         CatalogFileParser(settings),

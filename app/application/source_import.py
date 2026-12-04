@@ -23,7 +23,7 @@ from app.domain.catalog import (
     json_value,
     normalize_text,
 )
-from app.domain.source_publication import next_source_run
+from app.domain.source_publication import SUPPLIER_POLICY, next_source_run
 from app.observability import timed
 
 
@@ -585,6 +585,7 @@ class SourceImport:
                 price_date=snapshot["price_date"].isoformat(),
                 statistics=snapshot["statistics"],
                 file_name=snapshot["file_name"],
+                bytes=snapshot["file_size"],
             )
             total = snapshot["statistics"]["unique_ens"]
             unit.update(
@@ -689,7 +690,10 @@ class SourceImport:
                 latest = self.repository.snapshots(unit, source["id"], limit=1)[0]
                 if latest["id"] != snapshot["id"]:
                     raise SourceFormatError("Получен более старый ранее принятый прайс")
-                if source["published_snapshot_id"] != snapshot["id"]:
+                if (
+                    source["published_snapshot_id"] != snapshot["id"]
+                    or source["publication_summary"].get("policy_version") != SUPPLIER_POLICY
+                ):
                     self.ready_for_publication(unit, fresh, run, counters, snapshot)
                     return
             self.finish(unit, fresh, run, "completed", counters)

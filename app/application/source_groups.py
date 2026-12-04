@@ -7,17 +7,17 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from app.application.category_selection import CategoryClassifier
 from app.domain.catalog import (
     CatalogError,
-    DependencyUnavailable,
     approved_category_exclusion,
     json_value,
+    normalize_text,
+    normalized_key,
 )
 from app.domain.product_identity import literal, source_features
-from app.domain.source_publication import group_signature, group_terms, group_words
+from app.domain.source_publication import group_terms, group_words, source_group_key
 
-GROUP_RULES = "4"
+GROUP_RULES = "5"
 BATCH = 500
 ADJECTIVE_ENDING = re.compile(r"(ный|ной|ная|ное|ные|овый|овая|овое|овые|ческий|ческие|ческая)$")
 TITLE_QUALIFIER = re.compile(r"\b(?:для|с|со|без|под|по|на)\b", re.I)
@@ -108,16 +108,15 @@ def category_names(categories: list[dict]) -> tuple[dict, dict]:
 
 
 class SourceGroups:
-    """Готовит план групп, переиспользуя индекс и единственный штатный answer_2."""
+    """Сопоставляет группы поставщиков по сохранённым SQL-правилам и пути."""
 
-    def __init__(self, store, repository, index, inference, settings):
-        """Использует общий SQL-снимок дерева, правила и существующий классификатор."""
+    def __init__(self, store, repository, settings):
+        """Использует общий SQL-снимок дерева и существующую таблицу сопоставлений."""
         self.store = store
         self.repository = repository
-        self.classifier = CategoryClassifier(index, inference)
         self.settings = settings
 
-    def collect(self, snapshot, names, checkpoint) -> dict[str, Group]:
+    def collect(self, snapshot, checkpoint) -> dict[str, Group]:
         """Группирует один полный снимок, читая исходные строки порциями."""
         groups = {}
         after = ""
@@ -128,11 +127,12 @@ class SourceGroups:
             if not page:
                 return groups
             for row in page:
-                key, title, coherent = group_signature(row)
-                group = groups.setdefault(key, Group(title, row["category_path"], coherent))
-                terms = group_terms(group_words(title))
-                matched = self.match_row(row, names)
-                group.add(row["fields"], coherent, list(names.get(terms, {}).values()), matched)
+                path = row["category_path"]
+                key = source_group_key(path)
+                group = groups.setdefault(
+                    key, Group(path[-1] if path else "Прочие товары", path, bool(path))
+                )
+                group.add(row["fields"], bool(path), [], None)
             after = page[-1]["ens_number"]
 
     @staticmethod
@@ -182,153 +182,167 @@ class SourceGroups:
                 scores[cid] = (base, scope)
         if not scores:
             return None
-        best = max(scores.values())
-        candidates = [id_ for id_, score in scores.items() if score == best]
-        return candidates[0] if len(candidates) == 1 else None
+        return min(scores, key=lambda cid: (-scores[cid][0], -scores[cid][1], str(cid)))
 
-    def prepare(self, snapshot: dict, *, ai: bool, checkpoint) -> dict:
-        """Сохраняет правила и диагностируемые предложения отдельным этапом."""
-        revision, category_rows = self.store.index_snapshot()
-        names, available = category_names(category_rows)
-        groups = self.collect(snapshot, names, checkpoint)
-        with self.store.readonly() as unit:
-            previous = self.repository.mappings(unit, snapshot["source_id"])
-        summaries = Counter(
-            groups=len(groups), source_paths=len({tuple(g.path) for g in groups.values()})
-        )
-        saved, ai_cache = [], {}
+    def prepare(self, snapshot: dict, *, checkpoint) -> dict:
+        """Переиспользует принятые соответствия и завершает разбор каждой исходной группы."""
+        groups = self.collect(snapshot, checkpoint)
+        summaries = Counter(groups=len(groups), source_paths=len(groups), vlm_requests=0)
         categories, created_categories = set(), set()
-        for key, group in sorted(groups.items(), key=lambda item: (-item[1].count, item[0])):
-            old = previous.get(key)
-            if old and old["approved_by"] not in {None, "source_rules"}:
-                if old["status"] == "approved" and old["category_id"] in available:
+        ordered = sorted(groups.items(), key=lambda item: (-item[1].count, item[0]))
+        for offset in range(0, len(ordered), BATCH):
+            checkpoint()
+            with self.store.transaction() as unit:
+                unit.lock_taxonomy_change()
+                _, tree = self.store.index_snapshot()
+                names, available = category_names(tree)
+                siblings = {
+                    (row["parent_id"], normalized_key(row["name"])): row
+                    for row in tree
+                    if row["is_active"]
+                    and row["ancestors_active"]
+                    and row["review_status"] != "deprecated"
+                }
+                next_order = defaultdict(int)
+                for row in tree:
+                    parent = row["parent_id"]
+                    next_order[parent] = max(next_order[parent], row["sort_order"] + 1)
+                previous = self.repository.mappings(unit, snapshot["source_id"])
+                manual = defaultdict(set)
+                for saved in previous.values():
+                    if (
+                        saved["approved_by"] not in {None, "source_rules"}
+                        and saved["status"] == "approved"
+                        and saved["category_id"] in available
+                        and "source_path" in saved["evidence"]
+                    ):
+                        manual[source_group_key(saved["evidence"]["source_path"])].add(
+                            saved["category_id"]
+                        )
+                source = unit.get("sources", snapshot["source_id"])
+                rows = []
+                for key, group in ordered[offset : offset + BATCH]:
+                    old = previous.get(key)
+                    if old and old["status"] == "approved" and old["category_id"] in available:
+                        category_id = old["category_id"]
+                    else:
+                        category_id, rule = self.find_category(group, names, available, manual[key])
+                        created = []
+                        if category_id is None:
+                            category_id, created = self.create_path(
+                                unit, source, group, siblings, next_order
+                            )
+                            rule = "source_path"
+                        created_categories.update(created)
+                        rows.append(
+                            {
+                                "id": uuid4(),
+                                "source_id": source["id"],
+                                "external_category_key": key,
+                                "category_id": category_id,
+                                "status": "approved",
+                                "approved_by": "source_rules",
+                                "evidence": json_value(
+                                    {
+                                        "rule_version": GROUP_RULES,
+                                        "rule": rule,
+                                        "source_path": group.path,
+                                        "goods_type": group.title,
+                                        "positions": group.count,
+                                        "examples": group.examples,
+                                        "coherent": group.coherent,
+                                        "brands": group.brands.most_common(8),
+                                        "candidate_ids": [category_id],
+                                        "created_categories": created,
+                                    }
+                                ),
+                                "updated_at": datetime.now(UTC),
+                            }
+                        )
+                    categories.add(category_id)
                     summaries["mapped_positions"] += group.count
                     summaries["mapped_groups"] += 1
-                    categories.add(str(old["category_id"]))
-                    created_categories.update(old["evidence"].get("created_categories", ()))
-                    continue
-                if old["status"] == "rejected":
-                    summaries["ambiguous_groups"] += 1
-                    continue
-            updates = self.decide(group, old, revision, names, ai_cache, summaries, ai, checkpoint)
-            if updates["status"] == "approved":
-                summaries["mapped_positions"] += group.count
-                summaries["mapped_groups"] += 1
-                categories.add(str(updates["category_id"]))
-            else:
-                summaries["ambiguous_groups"] += 1
-            summaries["proposed_categories"] += bool(updates["evidence"].get("proposal"))
-            if old and all(old[k] == updates[k] for k in updates):
-                continue
-            saved.append(
-                {
-                    "id": uuid4(),
-                    "source_id": snapshot["source_id"],
-                    "external_category_key": key,
-                    **updates,
-                    "updated_at": datetime.now(UTC),
-                }
-            )
-            if len(saved) == BATCH:
-                self.persist(saved, checkpoint)
-                saved = []
-        self.persist(saved, checkpoint)
+                self.repository.save_mappings(unit, rows)
         summaries["mapped_categories"] = len(categories)
         summaries["new_categories"] = len(created_categories)
         summaries["reused_categories"] = len(categories - created_categories)
         return dict(summaries)
 
-    def persist(self, rows: list[dict], checkpoint) -> None:
-        """Записывает порцию плана между проверками остановки."""
-        if rows:
-            checkpoint()
-            with self.store.transaction() as unit:
-                self.repository.save_mappings(unit, rows)
-
-    def decide(self, group, old, revision, names, cache, counts, ai, checkpoint) -> dict:
-        """Утверждает точное соответствие или сохраняет проверяемую гипотезу."""
+    def find_category(self, group, names, available, manual) -> tuple[object, str]:
+        """Ранжирует точный путь, синонимы и предметные названия с учётом ветки."""
+        if len(manual) == 1:
+            return next(iter(manual)), "operator_mapping"
+        if not group.path:
+            return None, "source_path"
         terms = group_terms(group_words(group.title))
-        existing = names.get(terms, {})
-        candidates = [row for cid, row in existing.items() if cid not in group.excluded]
-        details = {
-            "rule_version": GROUP_RULES,
-            "taxonomy_revision": revision,
-            "source_path": group.path,
-            "goods_type": group.title,
-            "coherent": group.coherent,
-            "positions": group.count,
-            "examples": group.examples,
-            "brands": group.brands.most_common(8),
-            "candidate_ids": [str(row["id"]) for row in candidates],
-        }
-        previous = old["evidence"] if old else {}
-        if len(group.matches) == 1:
-            cid, positions = next(iter(group.matches.items()))
-            if positions == group.count:
-                details["candidate_ids"] = [str(cid)]
-                details["rule"] = "product_subject_and_source_path"
-                return self.decision(details, cid, approved=True)
-        if len(terms) > 1 and len(candidates) == 1 and group.coherent and len(existing) == 1:
-            details["rule"] = "exact_group_name"
-            return self.decision(details, candidates[0]["id"], approved=True)
-        if (
-            previous.get("rule_version") == GROUP_RULES
-            and previous.get("taxonomy_revision") == revision
-        ):
-            for key in ("proposal", "inference", "suggested_id"):
-                if previous.get(key):
-                    details[key] = previous[key]
-        # Функция в контексте направления отделяет, например, разные виды клапанов.
-        context = terms, tuple(group_terms(group_words(part)) for part in group.path[:2])
-        if (
-            ai
-            and group.coherent
-            and group.title
-            and "inference" not in details
-            and (context in cache or counts["search_calls"] < self.settings.source_group_vlm_limit)
-        ):
-            checkpoint()
-            if context not in cache:
-                cache[context] = self.analyze(group, counts)
-            details.update(cache[context])
-        return self.decision(details)
+        path_terms = set(group_terms(group_words(" ".join(group.path[:-1])))) - GENERIC_SCOPE
+        matches = Counter(
+            filter(
+                None,
+                (
+                    self.match_row({"category_path": group.path, "fields": {"name": name}}, names)
+                    for name in group.examples
+                ),
+            )
+        )
+        exact = names.get(terms, {}) if group.path else {}
+        key = normalized_key(group.title)
+        candidates = []
+        for cid in set(exact) | set(matches):
+            row = available[cid]
+            if any(approved_category_exclusion(name, row) for name in group.examples):
+                continue
+            scope = len(
+                path_terms & set(group_terms(group_words(" ".join(row["path_names"][:-1]))))
+            )
+            same_name = key in {normalized_key(name) for name in (row["name"], *row["aliases"])}
+            if not scope and len(terms) <= 1 and not same_name and cid not in matches:
+                continue
+            candidates.append((-int(same_name), -scope, -matches[cid], str(cid), cid))
+        return (min(candidates)[-1], "ranked_category") if candidates else (None, "source_path")
 
     @staticmethod
-    def decision(evidence: dict, category=None, *, approved=False) -> dict:
-        """Использует общий контракт подтверждённых и спорных соответствий."""
-        return {
-            "category_id": category,
-            "status": "approved" if approved else "ambiguous",
-            "approved_by": "source_rules" if approved else None,
-            "evidence": json_value(evidence),
-        }
-
-    def analyze(self, group: Group, counts: Counter) -> dict:
-        """Использует уже утверждённый prompt, а вывод сохраняет для проверки человеком."""
-        fields = {"name": group.title, "technical_characteristics": "\n".join(group.examples)}
-        facts = {
-            "product_type": group.title,
-            "generic_type": group.title,
-            "purpose": " → ".join(group.path[:2]),
-            "source_group_samples": group.examples,
-        }
-        counts["search_calls"] += 1
-        try:
-            result = self.classifier.select(fields, facts, ignore_group_event)
-        except DependencyUnavailable as error:
-            return {"inference": {"technical_failure": True, "reason": str(error)}}
-        counts["vlm_requests"] += 1
-        choice = result.category["category_id"] if result.category else result.suggested_id
-        return {
-            "inference": {
-                "reason": result.reason,
-                "technical_failure": result.technical_failure,
-                "candidates": [row["category_id"] for row in result.candidates],
-                "model_revision": result.provenance.get("model_revision"),
-            },
-            "suggested_id": choice,
-            "proposal": result.proposal,
-        }
+    def create_path(unit, source, group, siblings, next_order) -> tuple[UUID, list[UUID]]:
+        """Дополняет иерархию под общей блокировкой дерева, сохраняя её глубину."""
+        fallback = ["Каталоги поставщиков", source["name"], "Прочие товары"]
+        path = [normalize_text(part) for part in group.path]
+        path = list(filter(None, path)) or fallback
+        if len(path) > 4:
+            path = [*path[:3], " · ".join(path[3:])]
+        created = []
+        parent = None
+        for level, name in enumerate(path, 1):
+            key = parent, normalized_key(name)
+            row = siblings.get(key)
+            if row and level == len(path) and not row["is_assignable"]:
+                if len(path) == 4:
+                    raise CatalogError("Конечный узел исходной группы закрыт для назначения")
+                path.append("Прочие товары")
+            if not row:
+                uuid = uuid4()
+                row = unit.add(
+                    "categories",
+                    id=uuid,
+                    name=name,
+                    parent_id=parent,
+                    slug="supplier-" + uuid.hex,
+                    sort_order=next_order[parent],
+                    source="custom",
+                    is_assignable=True,
+                    review_status="provisional",
+                )
+                unit.add(
+                    "category_origins",
+                    category_id=uuid,
+                    origin="supplier",
+                    reason="Исходная группа поставщика",
+                    product_type=group.title,
+                )
+                siblings[key] = row
+                next_order[parent] += 1
+                created.append(uuid)
+            parent = row["id"]
+        return parent, created
 
     def approve(self, unit, mapping: dict, category_id, *, create=False) -> dict:
         """Проверяет доступность выбранной категории и безопасно применяет предложение."""

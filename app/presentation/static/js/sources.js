@@ -28,18 +28,31 @@ const stats = {
   subcategory_paths: 'Путей подкатегорий', errors: 'Ошибок парсинга',
 };
 const publicationStats = {
-  published: 'Опубликовано позиций', new_products: 'Новых товаров', matched_products: 'Совпавших товаров',
-  new_offers: 'Новых предложений', changed_prices: 'ЕНС с изменённой ценой', price_events: 'Наблюдений цены',
-  unchanged: 'Неизменившихся', added: 'Новых ЕНС', disappeared: 'Исчезнувших', restored: 'Восстановленных',
-  changed_goods: 'Изменились сведения', changed_groups: 'Изменилось размещение',
-  mapped_groups: 'Групп сопоставлено', mapped_positions: 'Позиций в сопоставленных группах',
-  positions_with_category: 'Позиций с назначенной категорией', identity_reviews: 'Спорных совпадений',
-  proposed_categories: 'Предложено категорий', new_categories: 'Создано категорий',
-  reused_categories: 'Переиспользовано категорий',
+  price_events: 'Наблюдений цены', changed_goods: 'Изменились сведения', changed_groups: 'Изменилось размещение',
+  identity_reviews: 'Спорных совпадений', article_differences: 'Различий при сопоставлении по артикулу',
   review: 'На проверке', conflict: 'Конфликтов', error: 'Ошибок публикации',
   vlm_requests: 'Запросов VLM', search_calls: 'Поисков кандидатов по группам',
 };
 const count = value => value == null ? '—' : value.toLocaleString('ru');
+const publicationBlocks = {
+  goods: {
+    unique_positions: 'Уникальных позиций', published: 'Распределено в этой операции',
+    new_products: 'Создано карточек', matched_products: 'Сопоставлено с карточками',
+    merged_products: 'Объединено карточек', unique_products: 'Уникальных карточек в каталоге',
+    article_grouped_positions: 'Позиций в группах артикулов', article_groups: 'Групп артикулов',
+    without_article: 'Самостоятельных товаров без артикула', unallocated: 'Без категории',
+  },
+  categories: {
+    groups: 'Исходных групп', mapped_groups: 'Сопоставлено групп',
+    reused_categories: 'Использовано категорий', new_categories: 'Создано категорий',
+    positions_with_category: 'Позиций с категорией в каталоге',
+  },
+  prices: {
+    new_offers: 'Создано предложений', active_offers: 'Предложений в каталоге',
+    changed_prices: 'Цен обновлено', unchanged_prices: 'Цен сохранено',
+    disappeared: 'Исчезло позиций', restored: 'Восстановлено позиций', on_request: 'Цен «По запросу»',
+  },
+};
 const time = value => value ? new Date(value).toLocaleString('ru') : '—';
 const runTime = value => value ? new Date(value).toLocaleString('ru', {timeZone:'Europe/Riga', timeZoneName:'short'}) : '—';
 const day = value => value ? value.split('-').reverse().join('.') : '—';
@@ -58,7 +71,7 @@ function state(row) {
   }
   if (result.reason?.startsWith('robots.txt')) return 'Получение ограничено robots.txt';
   if (result.result === 'published' && row.last_job?.status === 'completed_with_issues') {
-    return 'Публикация завершена с замечаниями';
+    return 'Обработка завершена с ошибками';
   }
   return labels[result.result] || 'Не проверено';
 }
@@ -166,13 +179,16 @@ async function progress(row) {
   $('#source-report').hidden = !href;
   if (href) $('#source-report').href = '/api/v1' + href;
   const counters = details?.run.counters || {};
-  $('#source-file').textContent = counters.original_filename || counters.file_name ||
-    (counters.bytes ? (counters.bytes / 1048576).toFixed(1) + ' МиБ' : '');
+  $('#source-file').textContent = [counters.original_filename || counters.file_name,
+    counters.bytes && (counters.bytes / 1048576).toFixed(1) + ' МиБ'].filter(Boolean).join(' · ');
   const acquisition = ['publish', 'analyze'].includes(counters.mode) ? 'Из принятого снимка' :
     counters.acquisition === 'manual' ? 'Ручная загрузка' : 'Автоматическое скачивание';
+  const elapsed = job?.started_at && job.finished_at ?
+    Math.round((new Date(job.finished_at) - new Date(job.started_at)) / 1000) + ' с' : '—';
   definitions($('#source-result-meta'), job ? [
     ['Способ получения', acquisition], ['Дата прайса', day(counters.price_date)],
-    ['SHA-256', counters.sha256 || '—'], ['Результат проверки', counters.reason || status],
+    ['SHA-256', counters.sha256 || '—'], ['Время операции', elapsed],
+    ['Результат проверки', counters.reason || status],
   ] : []);
   const needsConfirmation = counters.result === 'confirmation_required' && job?.status === 'completed_with_issues';
   $('#source-confirmation').hidden = !needsConfirmation;
@@ -186,6 +202,17 @@ async function progress(row) {
   ].map(reason => element('li', reason)) : []));
   const data = counters.statistics;
   const published = {...counters.group_plan, ...counters.publication};
+  const finished = counters.result === 'published';
+  $('#source-publication').hidden = !counters.publication && !counters.group_plan;
+  for (const [block, fields] of Object.entries(publicationBlocks)) {
+    definitions($('#source-' + block), Object.entries(fields).map(([key, label]) => [
+      label, count(published[key] ?? 0),
+    ]));
+  }
+  $('#source-publication-result').textContent = !finished ? '' :
+    !published.unallocated && !published.conflict && !published.error && !published.review ?
+      `Обработка завершена. Все ${count(published.positions_with_category)} позиций поставщика распределены по категориям.` :
+      `Обработка завершена. Распределено ${count(published.published)} из ${count(published.unique_positions ?? job.operation_total)}. Причины отказов доступны в отчёте.`;
   const labelsForCounters = counters.group_plan || counters.publication ? {...stats, ...publicationStats} : stats;
   $('#source-stats').replaceChildren(...(data ? Object.entries(labelsForCounters).map(([key, label]) => {
     const row = document.createElement('div');
@@ -214,7 +241,7 @@ async function groupPage(after = '') {
   groupCursor = data.after;
   $('#source-group-next').hidden = !groupCursor;
   if (!data.items.length) {
-    $('#source-group-items').replaceChildren(element('li', 'Спорных групп на этой странице нет'));
+    $('#source-group-items').replaceChildren(element('li', 'Сохранённых соответствий пока нет'));
     return;
   }
   if (!taxonomy.length) taxonomy = await api('/categories/tree');
@@ -223,10 +250,11 @@ async function groupPage(after = '') {
   $('#source-group-items').replaceChildren(...data.items.map(mapping => {
     const {evidence} = mapping;
     const li = element('li');
-    li.append(element('strong', evidence.goods_type || 'Тип не определён'),
-      element('p', [...evidence.source_path, count(evidence.positions) + ' поз.'].join(' · ')),
-      element('p', evidence.examples.join(' · '), 'muted'));
-    const options = new Set([evidence.suggested_id, ...evidence.candidate_ids,
+    li.append(element('strong', evidence.goods_type || 'Товарная группа'),
+      element('p', [...(evidence.source_path || []), count(evidence.positions) + ' поз.'].join(' · ')),
+      element('p', (evidence.examples || []).join(' · '), 'muted'),
+      element('p', byId.get(mapping.category_id)?.path_names.join(' → ') || 'Категория недоступна'));
+    const options = new Set([mapping.category_id, evidence.suggested_id, ...(evidence.candidate_ids || []),
       ...(evidence.inference?.candidates || [])]);
     const selectCategory = element('select');
     selectCategory.setAttribute('aria-label', 'Категория для ' + evidence.goods_type);
@@ -234,7 +262,8 @@ async function groupPage(after = '') {
     search.type = 'search';
     search.placeholder = 'Поиск категории';
     search.setAttribute('aria-label', 'Поиск категории для ' + evidence.goods_type);
-    const approve = element('button', 'Утвердить категорию');
+    const approve = element('button', 'Изменить соответствие');
+    approve.title = 'Сохранить выбранную категорию для группы источника';
     approve.type = 'button';
     function categoryOptions() {
       const query = search.value.trim().toLocaleLowerCase('ru');

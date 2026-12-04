@@ -135,7 +135,7 @@ function history() {
 let categoryRows = [];
 const expanded = new Set();
 const categoryOrigin = {ksr: 'Автоматически по КСР', automatic: 'Автоматическая',
-  manual: 'Вручную', petrovich: 'Исходная'};
+  supplier: 'Каталог поставщика', manual: 'Вручную', petrovich: 'Исходная'};
 
 function renderCategories() {
   const query = $('#manage-category-search').value.trim().toLocaleLowerCase('ru');
@@ -150,7 +150,7 @@ function renderCategories() {
     children.set(category.parent_id, siblings);
   }
   const ids = new Set(active.map(category => category.id));
-  const filtered = active.filter(category => (!automatic || ['automatic', 'ksr'].includes(category.category_origin)) &&
+  const filtered = active.filter(category => (!automatic || ['automatic', 'ksr', 'supplier'].includes(category.category_origin)) &&
     category.path_names.join(' → ').toLocaleLowerCase('ru').includes(query));
   const visible = [];
   function appendBranch(category) {

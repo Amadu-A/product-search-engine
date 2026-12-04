@@ -99,8 +99,13 @@ def source_routes(service) -> APIRouter:
         after: Annotated[str, Query(max_length=64)] = "",
         limit: Annotated[int, Query(ge=1, le=100)] = 25,
     ):
-        """Показывает план соответствий, требующих проверки пользователя."""
+        """Показывает сохранённые соответствия групп поставщика."""
         return service.groups(source_id, after, limit)
+
+    @router.post("/supplier-offers/{offer_id}/separate")
+    def separate(offer_id: UUID):
+        """Создаёт отдельную карточку для предложения и защищает ручное решение."""
+        return service.publication.separate_offer(offer_id)
 
     @router.post("/supplier-sources/{source_id}/groups/{mapping_id}/approve")
     def approve_group(source_id: UUID, mapping_id: UUID, value: GroupApproval):

@@ -538,6 +538,7 @@ def test_source_management_and_update_over_browser(browser_workspace, tmp_path, 
         assert job
         catalog.process(job)
         expect(page.locator("#source-progress-label")).to_have_text("Прайс разобран")
+        page.get_by_text("Технические подробности", exact=True).click()
         assert "Уникальных ЕНС" in page.locator("#source-stats").inner_text()
         assert "Ручная загрузка" in page.locator("#source-result-meta").inner_text()
         assert "Прайс разобран" in page.locator("#source-result-meta").inner_text()

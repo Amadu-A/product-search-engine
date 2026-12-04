@@ -7,23 +7,21 @@ from time import perf_counter
 from uuid import uuid4
 
 from app.application.source_groups import BATCH, category_names
-from app.domain.catalog import approved_category_exclusion, normalized_key
+from app.domain.catalog import ConflictError, json_value, normalized_key
 from app.domain.product_identity import (
-    canonical_brand,
     claim_value,
-    decide_identity,
-    identity_conflicts,
     identity_key,
     identity_profile,
     identity_retrieval_keys,
     searchable_mpn,
 )
 from app.domain.source_publication import (
-    group_signature,
+    SUPPLIER_POLICY,
     next_source_run,
     price_values,
     record_changes,
     reused_code,
+    source_group_key,
     source_title,
 )
 
@@ -38,9 +36,13 @@ class SourcePublication:
     def run(self, snapshot, source, counters, checkpoint, advance, finish) -> None:
         """Курсор, данные страницы и агрегированные показатели фиксируются одним коммитом."""
         mode = counters["mode"]
+        if counters.get("publication_policy") != SUPPLIER_POLICY:
+            for key in ("group_plan", "publication", "publication_cursor", "publication_phase"):
+                counters.pop(key, None)
+            counters["publication_policy"] = SUPPLIER_POLICY
         if not counters.get("group_plan"):
             started = perf_counter()
-            plan = self.groups.prepare(snapshot, ai=mode == "analyze", checkpoint=checkpoint)
+            plan = self.groups.prepare(snapshot, checkpoint=checkpoint)
             counters.update(group_plan=plan, groups_seconds=round(perf_counter() - started, 3))
             with self.store.transaction() as unit:
                 advance(unit, counters, 0, "Подготовлены соответствия групп поставщика")
@@ -54,6 +56,7 @@ class SourcePublication:
         counters["baseline_id"] = str(baseline) if baseline else None
         stats = Counter(counters.get("publication", {}))
         cursor = counters.get("publication_cursor", "")
+        taxonomy_revision, available = None, {}
         while counters.get("publication_phase") != "missing":
             checkpoint()
             with self.store.transaction() as unit:
@@ -65,8 +68,10 @@ class SourcePublication:
                     )
                     break
                 unit.freeze_taxonomy()
-                _, tree = self.store.index_snapshot()
-                _, available = category_names(tree)
+                revision, tree = self.store.index_snapshot()
+                if taxonomy_revision != revision:
+                    taxonomy_revision = revision
+                    _, available = category_names(tree)
                 delta = self.apply_page(
                     unit, snapshot, source, baseline, records, mappings, available
                 )
@@ -93,6 +98,12 @@ class SourcePublication:
                     counters.update(publication=dict(stats), publication_cursor=cursor)
                     advance(unit, counters, stats["processed"], None)
                     continue
+                state = self.repository.publication_summary(unit, snapshot["id"], source["id"])
+                for field, total in state.items():
+                    stats[field] = total
+                stats["unchanged_prices"] = max(0, stats["published"] - stats["price_events"])
+                stats["policy_version"] = SUPPLIER_POLICY if not stats["unallocated"] else 0
+                stats["on_request"] = snapshot["statistics"].get("on_request", 0)
                 now = datetime.now(UTC)
                 config = {**source, "published_snapshot_id": snapshot["id"]}
                 unit.update(
@@ -131,33 +142,29 @@ class SourcePublication:
                 if row["ens_number"] not in existing and row["fields"].get("jde_number")
             },
         )
-        profiles = {
-            row["ens_number"]: identity_profile(row["fields"])
+        repair = source["publication_summary"].get("policy_version") != SUPPLIER_POLICY
+        needs_lookup = {
+            row["article_key"]
             for row in records
-            if row["ens_number"] not in existing
+            if row["article_key"]
+            and not existing.get(row["ens_number"], {}).get("supplier_separate")
+            and not (
+                (old_key := existing.get(row["ens_number"], {}).get("article_key"))
+                and old_key != row["article_key"]
+            )
+            and (
+                repair
+                or row["ens_number"] not in existing
+                or row["article_key"] != existing[row["ens_number"]]["article_key"]
+            )
         }
-        lookups = {ens: identity_retrieval_keys(profile) for ens, profile in profiles.items()}
-        codes = {
-            ens: {
-                normalized_key(value)
-                for value in [*profile["codes"], claim_value(profile, "mpn")]
-                if value
-            }
-            for ens, profile in profiles.items()
-        }
-        by_key, by_code = self.repository.identity_candidates(
-            unit,
-            sorted({key for values in lookups.values() for key in values}),
-            {code for values in codes.values() for code in values},
+        matching = self.repository.article_products(unit, needs_lookup)
+        identifiers = {pid for bucket in matching.values() for pid in bucket}
+        identifiers.update(
+            offer["product_id"] for offer in existing.values() if offer["product_id"]
         )
-        terms = {claim_value(profile, "brand") for profile in profiles.values()}
-        for bucket in (*by_key.values(), *by_code.values()):
-            terms.update(claim_value(profile, "brand") for _, profile in bucket.values())
-        aliases = unit.approved_brand_aliases(terms)
-        all_ids = {pid for bucket in (*by_key.values(), *by_code.values()) for pid in bucket} | {
-            row["product_id"] for row in existing.values() if row["product_id"]
-        }
-        cards = self.repository.products(unit, all_ids)
+        cards = self.repository.products(unit, identifiers)
+        linked = self.repository.linked_articles(unit, identifiers) if needs_lookup else {}
         changes = {
             "snapshot_id": snapshot["id"],
             "products": [],
@@ -171,22 +178,52 @@ class SourcePublication:
             "resolved": [],
         }
         stats = Counter()
+        redirects = {}
+        chosen = {}
+        for article, candidates in sorted(matching.items()):
+            active = [
+                cards[pid]
+                for pid in candidates
+                if pid in cards
+                and pid not in redirects
+                and cards[pid]["status"] != "retired"
+                and not (linked[pid] - {article})
+            ]
+            if not active:
+                continue
+            if len(active) > 1:
+                target = self.merge_article(unit, article, active, redirects, stats)
+            else:
+                target = active[0]
+            chosen[article] = target
         for row in records:
             ens = row["ens_number"]
             before, offer = previous.get(ens), existing.get(ens)
             stats["processed"] += 1
             self.compare(stats, row, before)
+            article = row["article_key"]
+            target = chosen.get(article)
             if offer:
+                pid = offer["product_id"]
+                while pid in redirects:
+                    pid = redirects[pid]
+                product = cards.get(pid)
+                if (
+                    not offer["supplier_separate"]
+                    and offer["article_key"] in {None, article}
+                    and article in needs_lookup
+                ):
+                    if target:
+                        product = target
+                    elif product and linked[pid] - {article}:
+                        product = self.make_product(row, identity_profile(row["fields"]), changes)
+                        chosen[article] = product
+                        stats["new_products"] += 1
+                    stats["matched_products"] += bool(
+                        target and target["id"] != offer["product_id"]
+                    )
                 self.update_offer(
-                    row,
-                    offer,
-                    cards.get(offer["product_id"]),
-                    snapshot,
-                    source,
-                    mappings,
-                    available,
-                    changes,
-                    stats,
+                    row, offer, product, snapshot, source, mappings, available, changes, stats
                 )
                 continue
             jde = row["fields"].get("jde_number")
@@ -194,46 +231,24 @@ class SourcePublication:
                 reused_code(old, row["fields"]) for old in replaced_codes[jde]
             ):
                 self.issue(
-                    changes,
-                    stats,
-                    row,
-                    "conflict",
-                    "JDE связан с другим исполнением",
-                    jde=jde,
+                    changes, stats, row, "conflict", "JDE связан с другим исполнением", jde=jde
                 )
                 continue
-            candidates = self.candidates(lookups[ens], codes[ens], by_key, by_code, cards)
-            profile = profiles[ens]
-            decision = decide_identity(
-                canonical_brand(profile, aliases),
-                [(pid, canonical_brand(facts, aliases)) for pid, (_, facts) in candidates.items()],
-                overflow=len(candidates) > 24,
-            )
-            product = cards.get(decision["product_id"])
-            if not product:
-                if not source_title(row["fields"]):
-                    self.issue(changes, stats, row, "review", "Недостаточно сведений об изделии")
-                    continue
-                product = self.make_product(row, profile, decision, changes)
-                cards[product["id"]] = product
-                if not product["attributes"].get("identity_deferred"):
-                    for key in lookups[ens]:
-                        by_key[key][product["id"]] = product, profile
-                stats["new_products"] += 1
-            else:
+            if not source_title(row["fields"]):
+                self.issue(changes, stats, row, "error", "Нет названия товарной позиции")
+                continue
+            if target:
+                product = target
                 stats["matched_products"] += 1
-            pending = decision["decision"] == "uncertain"
-            self.assign(row, product, mappings, available, changes, stats, pending=pending)
-            if pending:
-                stats["identity_reviews"] += 1
-                self.issue(
-                    changes,
-                    stats,
-                    row,
-                    "review",
-                    "Совпадение требует проверки",
-                    candidates=decision["candidates"][:24],
-                )
+                stats["article_differences"] += normalized_key(
+                    product["canonical_name"]
+                ) != normalized_key(row["fields"]["name"])
+            else:
+                product = self.make_product(row, identity_profile(row["fields"]), changes)
+                if article:
+                    chosen[article] = product
+                stats["new_products"] += 1
+            self.assign(row, product, mappings, available, changes, stats)
             self.offer_values(row, product, None, snapshot, source, changes)
             stats["new_offers"] += 1
             stats["price_events"] += 1
@@ -241,6 +256,48 @@ class SourcePublication:
         self.resolve_directories(unit, changes["products"])
         self.repository.write(unit, changes)
         return stats
+
+    @staticmethod
+    def merge_article(unit, article, cards, redirects, stats) -> dict:
+        """Консолидирует карточки по точному ключу, отдавая приоритет ручной категории."""
+        cards = [card for card in cards if card["id"] not in redirects]
+        if not cards:
+            raise ConflictError("Связи артикулов изменились одновременно с публикацией")
+        target, *duplicates = sorted(
+            cards,
+            key=lambda card: (
+                not unit.has_manual_product_category(card) if card["category_id"] else True,
+                card["status"] != "identified",
+                card["category_id"] is None,
+                card["created_at"],
+                card["id"],
+            ),
+        )
+        if duplicates:
+            unit.merge_products(
+                {
+                    "survivor": str(target["id"]),
+                    "duplicates": [str(card["id"]) for card in duplicates],
+                    "key": "supplier-article:" + article,
+                    "proofs": {
+                        "policy": SUPPLIER_POLICY,
+                        "article": article,
+                        "differences": [
+                            field
+                            for field in (
+                                "canonical_name",
+                                "brand_id",
+                                "manufacturer_id",
+                                "category_id",
+                            )
+                            if any(card[field] != target[field] for card in duplicates)
+                        ],
+                    },
+                }
+            )
+            redirects.update({card["id"]: target["id"] for card in duplicates})
+            stats["merged_products"] += len(duplicates)
+        return target
 
     @staticmethod
     def resolve_directories(unit, products: list[dict]) -> None:
@@ -251,6 +308,42 @@ class SourcePublication:
             entries = {name: unit.directory_candidate(directory, name) for name in ordered}
             for product, name in zip(products, names, strict=True):
                 product[role + "_id"] = entries.get(name)
+
+    def separate_offer(self, offer_id) -> dict:
+        """Переносит выбранное предложение в собственную карточку, сохраняя интервалы цены."""
+        with self.store.readonly() as unit:
+            previous = unit.get("offers", offer_id)
+        with (
+            self.store.record_lock(f"source:{previous['source_id']}"),
+            self.store.transaction() as unit,
+        ):
+            offer = unit.get("offers", offer_id, lock=True)
+            if offer["supplier_separate"]:
+                return json_value(offer)
+            if (
+                not offer["supplier_normalized_id"]
+                or not offer["product_id"]
+                or offer["status"] == "retired"
+            ):
+                raise ConflictError("Для разделения выберите действующее предложение поставщика")
+            norm = unit.get("normalized_records", offer["supplier_normalized_id"])
+            fields = norm["attributes"]["fields"]
+            original = unit.get("products", offer["product_id"], lock=True)
+            product = unit.add(
+                "products",
+                canonical_name=fields["name"],
+                category_id=original["category_id"],
+                unit_code=fields.get("unit"),
+                attributes={
+                    "identity_profile": identity_profile(fields),
+                    "supplier_manual_split": {
+                        "offer_id": str(offer_id),
+                        "from": str(original["id"]),
+                    },
+                },
+            )
+            unit.update("offers", offer["id"], product_id=product["id"], supplier_separate=True)
+            return json_value(unit.get("offers", offer_id))
 
     @staticmethod
     def compare(stats, row, before) -> None:
@@ -266,29 +359,11 @@ class SourcePublication:
         stats["price_only"] += price and not (goods or group)
 
     @staticmethod
-    def candidates(keys, codes, by_key, by_code, cards) -> dict:
-        """Объединяет только ограниченные индексные выборки, прекращая переполнение."""
-        found = {}
-        for key, buckets in [
-            *((key, by_key) for key in keys),
-            *((code, by_code) for code in codes),
-        ]:
-            for pid, facts in buckets[key].items():
-                if pid in cards and cards[pid]["status"] != "retired":
-                    found[pid] = facts
-                if len(found) > 24:
-                    return found
-        return found
-
-    @staticmethod
-    def make_product(row, profile, decision, changes) -> dict:
+    def make_product(row, profile, changes) -> dict:
         """Создаёт собственный UUID и регистрирует только допустимые поисковые доказательства."""
         fields = row["fields"]
         product_id = uuid4()
-        deferred = decision["decision"] == "uncertain"
-        attributes = {"identity_profile": profile, "identity_deferred": deferred}
-        if deferred:
-            attributes["identity_candidates"] = decision["candidates"][:24]
+        attributes = {"identity_profile": profile}
         product = {
             "id": product_id,
             "canonical_name": source_title(fields),
@@ -301,14 +376,13 @@ class SourcePublication:
             "model": claim_value(profile, "model"),
         }
         changes["products"].append(product)
-        if not deferred:
-            changes["product_identity_keys"].extend(
-                {"identity_key": key, "product_id": product_id}
-                for key in identity_retrieval_keys(profile)
-            )
+        changes["product_identity_keys"].extend(
+            {"identity_key": key, "product_id": product_id}
+            for key in identity_retrieval_keys(profile)
+        )
         mpn = claim_value(profile, "mpn")
         issuer = claim_value(profile, "brand") or claim_value(profile, "manufacturer")
-        if mpn and issuer and identity_key(profile) and not deferred:
+        if mpn and issuer and identity_key(profile):
             changes["product_identifiers"].append(
                 {
                     "id": uuid4(),
@@ -323,36 +397,26 @@ class SourcePublication:
             )
         return product
 
-    def assign(self, row, product, mappings, available, changes, stats, *, pending=False) -> None:
-        """Заполняет пустую категорию только действующим применимым соответствием."""
-        if product["category_id"] or product["id"] in changes["categories"]:
-            stats["positions_with_category"] += 1
-            stats["published"] += not pending
-            if not pending:
-                changes["resolved"].append(row["ens_number"])
-            return
-        key, _, _ = group_signature(row)
-        mapping = mappings.get(key)
-        category = (
-            available.get(mapping["category_id"])
-            if mapping and mapping["status"] == "approved"
-            else None
-        )
-        if category and not approved_category_exclusion(row["fields"]["name"], category):
+    def assign(self, row, product, mappings, available, changes, stats) -> None:
+        """Назначает категорию источника карточке без действующей категории."""
+        if not product["category_id"] and product["id"] not in changes["categories"]:
+            key = source_group_key(row["category_path"])
+            mapping = mappings.get(key)
+            category = available.get(mapping["category_id"]) if mapping else None
+            if not category:
+                self.issue(
+                    changes,
+                    stats,
+                    row,
+                    "error",
+                    "Сохранённое соответствие группы недоступно",
+                    group_key=key,
+                )
+                return
             changes["categories"][product["id"]] = category["id"]
-            stats["positions_with_category"] += 1
-            stats["published"] += not pending
-            if not pending:
-                changes["resolved"].append(row["ens_number"])
-        elif not pending:
-            self.issue(
-                changes,
-                stats,
-                row,
-                "review",
-                "Нет подтверждённого соответствия группы",
-                group_key=key,
-            )
+        stats["positions_with_category"] += 1
+        stats["published"] += 1
+        changes["resolved"].append(row["ens_number"])
 
     def update_offer(
         self, row, offer, product, snapshot, source, mappings, available, changes, stats
@@ -363,9 +427,10 @@ class SourcePublication:
             self.issue(changes, stats, row, "conflict", "Связь предложения с карточкой недоступна")
             return
         different = offer["supplier_normalized_id"] != row["normalized_id"]
-        conflicts = reused_code(old, fields) if different else []
-        if different and not conflicts:
-            conflicts = identity_conflicts(unit_profile(product), identity_profile(fields))
+        same_article = row["article_key"] and row["article_key"] == offer["article_key"]
+        conflicts = reused_code(old, fields) if different and not same_article else []
+        if not row["article_key"] or not offer["article_key"]:
+            conflicts = [field for field in conflicts if field != "article"]
         if conflicts:
             self.issue(
                 changes,
@@ -378,22 +443,9 @@ class SourcePublication:
             )
             return
         restored = offer["status"] == "unavailable"
-        pending = product["status"] != "identified" and product["attributes"].get(
-            "identity_deferred"
-        )
-        self.assign(row, product, mappings, available, changes, stats, pending=pending)
-        if pending:
-            stats["identity_reviews"] += 1
-            self.issue(
-                changes,
-                stats,
-                row,
-                "review",
-                "Совпадение требует проверки",
-                candidates=product["attributes"].get("identity_candidates", []),
-            )
+        self.assign(row, product, mappings, available, changes, stats)
         stats["restored"] += restored
-        if different or restored:
+        if different or restored or product["id"] != offer["product_id"]:
             self.offer_values(row, product, offer, snapshot, source, changes)
             stats["updated_offers"] += 1
         if (
@@ -464,11 +516,3 @@ class SourcePublication:
                 "evidence": {"reason": reason, **evidence},
             }
         )
-
-
-def unit_profile(product: dict) -> dict:
-    """Проверяет ранее подтверждённые факты и сохраняет совместимость с прежними карточками."""
-    attributes = product["attributes"]
-    return attributes.get("identity_profile") or identity_profile(
-        {"name": product["canonical_name"]}, attributes.get("understanding")
-    )
